@@ -181,14 +181,36 @@ function parsePlainWithLinks(
   return nodes;
 }
 
+const NAMED_COLORS: Record<string, string> = {
+  amber: '#e8a84b',
+  sky: '#60a5fa',
+  emerald: '#4cc38a',
+  rose: '#f472b6',
+  violet: '#a78bfa',
+  red: '#f87171',
+  lime: '#a3e635',
+  orange: '#fb923c',
+  muted: 'var(--ink-muted)',
+};
+
+const FONT_CLASS_MAP: Record<string, string> = {
+  sans: "font-['Inter',sans-serif]",
+  jakarta: 'font-jakarta',
+  grotesk: 'font-grotesk',
+  serif: 'font-editorial text-[1.12em]',
+  lora: 'font-lora',
+  hand: 'font-hand text-[1.18em]',
+  mono: 'font-mono-ui text-[0.92em]',
+};
+
 function parseMarkdownInline(
   text: string,
   platform: PlatformType | undefined,
   keyPrefix: string
 ): React.ReactNode[] {
-  // Markdown inline tokens: [vec:key], [label](url), `code`, ==color:text== / ==highlight==, **bold**, ~~strike~~, *italic*
+  // Markdown inline tokens: [color:x]...[/color], [font:x]...[/font], [vec:key], [label](url), `code`, ==color:text==, **bold**, ~~strike~~, *italic*
   const mdRe =
-    /(\[vec:([a-z0-9_]+)\]|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|`([^`]+)`|==(?:(amber|yellow|sky|emerald|rose|violet):)?([^=\n]+)==|\*\*([^*]+)\*\*|~~([^~]+)~~|\*([^*\n]+)\*)/gi;
+    /(\[color:([#a-z0-9]+)\]([\s\S]*?)\[\/color\]|\[font:([a-z]+)\]([\s\S]*?)\[\/font\]|\[vec:([a-z0-9_]+)\]|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|`([^`]+)`|==(?:(amber|yellow|sky|emerald|rose|violet):)?([^=\n]+)==|\*\*([^*]+)\*\*|~~([^~]+)~~|\*([^*\n]+)\*)/gi;
 
   const nodes: React.ReactNode[] = [];
   let lastIndex = 0;
@@ -206,8 +228,22 @@ function parseMarkdownInline(
       );
     }
 
-    if (match[2] !== undefined) {
-      const vec = INLINE_VECTORS[match[2].toLowerCase()];
+    if (match[2] !== undefined && match[3] !== undefined) {
+      const col = NAMED_COLORS[match[2].toLowerCase()] || (match[2].startsWith('#') ? match[2] : undefined);
+      nodes.push(
+        <span key={`${keyPrefix}-col-${idx}`} style={col ? { color: col } : undefined}>
+          {parseMarkdownInline(match[3], platform, `${keyPrefix}-ci-${idx}`)}
+        </span>
+      );
+    } else if (match[4] !== undefined && match[5] !== undefined) {
+      const cls = FONT_CLASS_MAP[match[4].toLowerCase()] || '';
+      nodes.push(
+        <span key={`${keyPrefix}-fnt-${idx}`} className={cls}>
+          {parseMarkdownInline(match[5], platform, `${keyPrefix}-fi-${idx}`)}
+        </span>
+      );
+    } else if (match[6] !== undefined) {
+      const vec = INLINE_VECTORS[match[6].toLowerCase()];
       if (vec) {
         const Icon = vec.Icon;
         nodes.push(
@@ -222,30 +258,30 @@ function parseMarkdownInline(
       } else {
         nodes.push(match[0]);
       }
-    } else if (match[3] && match[4] && isSafeHref(match[4])) {
+    } else if (match[7] && match[8] && isSafeHref(match[8])) {
       nodes.push(
         <a
           key={`${keyPrefix}-md-${idx}`}
-          href={match[4]}
+          href={match[8]}
           target="_blank"
           rel="noopener noreferrer"
           onClick={(e) => e.stopPropagation()}
           className="text-[var(--accent)] underline decoration-[var(--accent)]/40 hover:decoration-[var(--accent)] underline-offset-2"
         >
-          {match[3]}
+          {match[7]}
         </a>
       );
-    } else if (match[5] !== undefined) {
+    } else if (match[9] !== undefined) {
       nodes.push(
         <code
           key={`${keyPrefix}-c-${idx}`}
           className="font-mono-ui text-[0.88em] px-1.5 py-0.5 rounded bg-[var(--bg-input)] border border-[var(--border-subtle)] text-[var(--accent)]"
         >
-          {match[5]}
+          {match[9]}
         </code>
       );
-    } else if (match[7] !== undefined) {
-      const col = (match[6] || '').toLowerCase();
+    } else if (match[11] !== undefined) {
+      const col = (match[10] || '').toLowerCase();
       const cls =
         col === 'sky'
           ? 'ont-hl ont-hl-sky'
@@ -258,25 +294,25 @@ function parseMarkdownInline(
           : 'ont-hl';
       nodes.push(
         <mark key={`${keyPrefix}-hl-${idx}`} className={cls}>
-          {parsePlainWithLinks(match[7], platform, `${keyPrefix}-hlp-${idx}`)}
+          {parsePlainWithLinks(match[11], platform, `${keyPrefix}-hlp-${idx}`)}
         </mark>
       );
-    } else if (match[8] !== undefined) {
+    } else if (match[12] !== undefined) {
       nodes.push(
         <strong key={`${keyPrefix}-b-${idx}`} className="font-semibold text-[var(--ink)]">
-          {parsePlainWithLinks(match[8], platform, `${keyPrefix}-bp-${idx}`)}
+          {parsePlainWithLinks(match[12], platform, `${keyPrefix}-bp-${idx}`)}
         </strong>
       );
-    } else if (match[9] !== undefined) {
+    } else if (match[13] !== undefined) {
       nodes.push(
         <del key={`${keyPrefix}-s-${idx}`} className="line-through text-[var(--ink-muted)]">
-          {parsePlainWithLinks(match[9], platform, `${keyPrefix}-sp-${idx}`)}
+          {parsePlainWithLinks(match[13], platform, `${keyPrefix}-sp-${idx}`)}
         </del>
       );
-    } else if (match[10] !== undefined) {
+    } else if (match[14] !== undefined) {
       nodes.push(
         <em key={`${keyPrefix}-i-${idx}`} className="italic">
-          {parsePlainWithLinks(match[10], platform, `${keyPrefix}-ip-${idx}`)}
+          {parsePlainWithLinks(match[14], platform, `${keyPrefix}-ip-${idx}`)}
         </em>
       );
     } else {
@@ -307,8 +343,23 @@ export function RichPostText({
   return <span className={className}>{content}</span>;
 }
 
+export function extractUrls(text: string): string[] {
+  const re = /(https?:\/\/[^\s<>)\]]+)/gi;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text || '')) !== null) {
+    const [clean] = splitTrailingPunctuation(m[1]);
+    if (isSafeHref(clean) && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
 export function hasRichSyntaxOrLink(text: string): boolean {
-  return /(https?:\/\/|www\.|t\.co\/|\*\*[^*]+\*\*|~~[^~]+~~|==[^=\n]+==|\[vec:[a-z0-9_]+\]|`[^`]+`|\[[^\]]+\]\(https?:\/\/|\*[^*\n]+\*)/i.test(
+  return /(https?:\/\/|www\.|t\.co\/|\*\*[^*]+\*\*|~~[^~]+~~|==[^=\n]+==|\[vec:[a-z0-9_]+\]|\[color:[#a-z0-9]+\]|\[font:[a-z]+\]|`[^`]+`|\[[^\]]+\]\(https?:\/\/|\*[^*\n]+\*)/i.test(
     text
   );
 }

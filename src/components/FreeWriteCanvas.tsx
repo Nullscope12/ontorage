@@ -11,12 +11,13 @@ import {
   PenTool,
   Smile,
   Image as ImageIcon,
-  Grid3X3,
   Undo2,
   Trash2,
   Copy,
   Shapes,
   Spline,
+  Pencil,
+  Check,
   Star,
   Flag,
   Zap,
@@ -59,11 +60,15 @@ import type {
   CanvasEdge,
   CanvasNode,
   CanvasNodeType,
+  CanvasPathPoint,
   CanvasStroke,
+  CanvasVectorPath,
   PageCanvasData,
   PortSide,
 } from '../types';
 import { makeId } from '../lib/platforms';
+import { HoverHint } from './HoverPreview';
+import { ColorSpectrumPicker } from './ColorSpectrumPicker';
 
 type Tool =
   | 'select'
@@ -74,6 +79,7 @@ type Tool =
   | 'diamond'
   | 'arrow'
   | 'bend_arrow'
+  | 'pencil'
   | 'pen';
 
 const COLOR_STYLES: Record<
@@ -133,6 +139,39 @@ const COLOR_STYLES: Record<
 
 const COLOR_KEYS: CanvasColor[] = ['amber', 'sky', 'emerald', 'rose', 'violet', 'ink'];
 
+function hexToRgba(hex: string, alpha: number): string {
+  const m = String(hex || '').trim().match(/^#([0-9a-f]{6})$/i);
+  if (!m) return `rgba(232,168,75,${alpha})`;
+  const n = parseInt(m[1], 16);
+  return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
+}
+
+function resolveCanvasColor(color?: CanvasColor): {
+  label: string;
+  stroke: string;
+  fillBg: string;
+  stickyBg: string;
+  text: string;
+} {
+  if (!color) return COLOR_STYLES.amber;
+  if (COLOR_STYLES[color]) return COLOR_STYLES[color];
+  if (/^#[0-9a-f]{6}$/i.test(color)) {
+    return {
+      label: color,
+      stroke: color,
+      fillBg: hexToRgba(color, 0.16),
+      stickyBg: hexToRgba(color, 0.24),
+      text: color,
+    };
+  }
+  return COLOR_STYLES.amber;
+}
+
+function markerIdForColor(color?: CanvasColor): string {
+  const ck = color === 'none' ? 'ink' : color || 'amber';
+  return `arrow-end-${ck.replace(/[^a-zA-Z0-9]/g, '')}`;
+}
+
 const VECTOR_SHAPES: Array<{ type: CanvasNodeType; label: string; preview: React.ReactNode }> = [
   {
     type: 'rect',
@@ -146,8 +185,8 @@ const VECTOR_SHAPES: Array<{ type: CanvasNodeType; label: string; preview: React
   },
   {
     type: 'ellipse',
-    label: 'Circle / Oval',
-    preview: <svg viewBox="0 0 32 24" className="w-6 h-5"><ellipse cx="16" cy="12" rx="13" ry="8" fill="none" stroke="currentColor" strokeWidth="2" /></svg>,
+    label: 'Circle',
+    preview: <svg viewBox="0 0 32 24" className="w-6 h-5"><circle cx="16" cy="12" r="9" fill="none" stroke="currentColor" strokeWidth="2" /></svg>,
   },
   {
     type: 'diamond',
@@ -360,6 +399,39 @@ function buildEdgePath(
   };
 }
 
+function vectorPathToD(path: CanvasVectorPath): string {
+  const pts = path.points;
+  if (!pts || pts.length === 0) return '';
+  let d = `M ${pts[0].x} ${pts[0].y}`;
+  for (let i = 1; i < pts.length; i += 1) {
+    const prev = pts[i - 1];
+    const curr = pts[i];
+    const c1x = prev.outX ?? prev.x;
+    const c1y = prev.outY ?? prev.y;
+    const c2x = curr.inX ?? curr.x;
+    const c2y = curr.inY ?? curr.y;
+    if (c1x === prev.x && c1y === prev.y && c2x === curr.x && c2y === curr.y) {
+      d += ` L ${curr.x} ${curr.y}`;
+    } else {
+      d += ` C ${c1x} ${c1y}, ${c2x} ${c2y}, ${curr.x} ${curr.y}`;
+    }
+  }
+  if (path.closed && pts.length > 1) {
+    const prev = pts[pts.length - 1];
+    const curr = pts[0];
+    const c1x = prev.outX ?? prev.x;
+    const c1y = prev.outY ?? prev.y;
+    const c2x = curr.inX ?? curr.x;
+    const c2y = curr.inY ?? curr.y;
+    if (c1x === prev.x && c1y === prev.y && c2x === curr.x && c2y === curr.y) {
+      d += ' Z';
+    } else {
+      d += ` C ${c1x} ${c1y}, ${c2x} ${c2y}, ${curr.x} ${curr.y} Z`;
+    }
+  }
+  return d;
+}
+
 function strokeToPath(points: Array<[number, number]>): string {
   if (!points.length) return '';
   if (points.length === 1) return `M ${points[0][0]} ${points[0][1]} l 0.1 0.1`;
@@ -380,6 +452,7 @@ interface FreeWriteCanvasProps {
   onExit: () => void;
   hiddenHeadingIds?: Set<string>;
   resolveHeadingId?: (y: number) => string | null;
+  headingTops?: Record<string, number>;
 }
 
 export function FreeWriteCanvas({
@@ -388,14 +461,18 @@ export function FreeWriteCanvas({
   onChange,
   hiddenHeadingIds,
   resolveHeadingId,
+  headingTops,
 }: FreeWriteCanvasProps) {
   const layerRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [tool, setTool] = useState<Tool>('select');
   const [defaultColor, setDefaultColor] = useState<CanvasColor>('amber');
+  const [pencilWidth, setPencilWidth] = useState<number>(2.5);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
+  const [selectedPathId, setSelectedPathId] = useState<string | null>(null);
+  const [selectedStrokeId, setSelectedStrokeId] = useState<string | null>(null);
   const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
   const [iconPickerOpen, setIconPickerOpen] = useState(false);
   const [shapePickerOpen, setShapePickerOpen] = useState(false);
@@ -418,6 +495,30 @@ export function FreeWriteCanvas({
     origH: number;
   } | null>(null);
   const [dragBend, setDragBend] = useState<{ edgeId: string } | null>(null);
+  const [dragStroke, setDragStroke] = useState<{
+    id: string;
+    startX: number;
+    startY: number;
+    origPoints: Array<[number, number]>;
+  } | null>(null);
+  const [dragPath, setDragPath] = useState<{
+    id: string;
+    startX: number;
+    startY: number;
+    origPoints: CanvasPathPoint[];
+  } | null>(null);
+  const [marquee, setMarquee] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+  const [selectedMultiIds, setSelectedMultiIds] = useState<string[]>([]);
+  const marqueeRef = useRef<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+  const selectedMultiRef = useRef<string[]>([]);
+  selectedMultiRef.current = selectedMultiIds;
+  const multiDragSnapshotRef = useRef<{
+    startX: number;
+    startY: number;
+    nodes: Record<string, { x: number; y: number }>;
+    strokes: Record<string, Array<[number, number]>>;
+    paths: Record<string, CanvasPathPoint[]>;
+  } | null>(null);
   const [connecting, setConnecting] = useState<{
     fromId?: string;
     fromSide?: PortSide;
@@ -430,11 +531,99 @@ export function FreeWriteCanvas({
     bendable?: boolean;
   } | null>(null);
   const [activeStroke, setActiveStroke] = useState<CanvasStroke | null>(null);
+  const [activePenPath, setActivePenPath] = useState<CanvasVectorPath | null>(null);
+  const [penCursorPt, setPenCursorPt] = useState<{ x: number; y: number } | null>(null);
+  const [draggingPenHandle, setDraggingPenHandle] = useState<{
+    mode: 'new' | 'anchor' | 'in' | 'out';
+    pathId?: string;
+    idx: number;
+  } | null>(null);
 
   const dataRef = useRef(data);
   dataRef.current = data;
+  const headingTopsRef = useRef(headingTops);
+  headingTopsRef.current = headingTops;
+  const resolveHeadingIdRef = useRef(resolveHeadingId);
+  resolveHeadingIdRef.current = resolveHeadingId;
+  const toolRef = useRef(tool);
+  toolRef.current = tool;
+  const dragNodeRef = useRef(dragNode);
+  dragNodeRef.current = dragNode;
+  const resizeNodeRef = useRef(resizeNode);
+  resizeNodeRef.current = resizeNode;
+  const dragBendRef = useRef(dragBend);
+  dragBendRef.current = dragBend;
+  const dragStrokeRef = useRef(dragStroke);
+  dragStrokeRef.current = dragStroke;
+  const dragPathRef = useRef(dragPath);
+  dragPathRef.current = dragPath;
+  const connectingRef = useRef(connecting);
+  connectingRef.current = connecting;
+  const activeStrokeRef = useRef(activeStroke);
+  activeStrokeRef.current = activeStroke;
+  const activePenPathRef = useRef(activePenPath);
+  activePenPathRef.current = activePenPath;
+  const draggingPenHandleRef = useRef(draggingPenHandle);
+  draggingPenHandleRef.current = draggingPenHandle;
 
-  const nodeMap = useMemo(() => new Map(data.nodes.map((n) => [n.id, n])), [data.nodes]);
+  // Bind an item's vertical position to its enclosing heading so it moves with heading expand/collapse & text growth
+  const bindHeadingAtY = (y: number): { linkedHeadingId: string | null; headingOffsetY: number | null } => {
+    const fn = resolveHeadingIdRef.current;
+    const hId = fn ? fn(y) : null;
+    if (!hId) return { linkedHeadingId: null, headingOffsetY: null };
+    const tops = headingTopsRef.current;
+    const hTop = tops && tops[hId] !== undefined ? tops[hId] : undefined;
+    return {
+      linkedHeadingId: hId,
+      headingOffsetY: hTop !== undefined ? Math.round(y - hTop) : null,
+    };
+  };
+
+  const getNodeDeltaY = (n: CanvasNode): number => {
+    if (!n.linkedHeadingId || n.headingOffsetY === undefined || n.headingOffsetY === null) return 0;
+    const hTop = headingTops?.[n.linkedHeadingId];
+    if (hTop === undefined) return 0;
+    return hTop + n.headingOffsetY - n.y;
+  };
+
+  const getStrokeDeltaY = (st: CanvasStroke): number => {
+    if (!st.linkedHeadingId || st.headingOffsetY === undefined || st.headingOffsetY === null || !st.points.length) return 0;
+    const hTop = headingTops?.[st.linkedHeadingId];
+    if (hTop === undefined) return 0;
+    return hTop + st.headingOffsetY - st.points[0][1];
+  };
+
+  const getPathDeltaY = (vp: CanvasVectorPath): number => {
+    if (!vp.linkedHeadingId || vp.headingOffsetY === undefined || vp.headingOffsetY === null || !vp.points.length) return 0;
+    const hTop = headingTops?.[vp.linkedHeadingId];
+    if (hTop === undefined) return 0;
+    return hTop + vp.headingOffsetY - vp.points[0].y;
+  };
+
+  const getEdgeDeltaY = (edge: CanvasEdge): number => {
+    if (edge.fromId || edge.toId) return 0; // connected edges follow node positions automatically
+    if (!edge.linkedHeadingId || edge.headingOffsetY === undefined || edge.headingOffsetY === null) return 0;
+    const hTop = headingTops?.[edge.linkedHeadingId];
+    if (hTop === undefined) return 0;
+    const anchorY = Math.min(edge.y1 || 0, edge.y2 || 0);
+    return hTop + edge.headingOffsetY - anchorY;
+  };
+
+  const effectiveNode = (n: CanvasNode): CanvasNode => {
+    const dy = getNodeDeltaY(n);
+    return dy ? { ...n, y: n.y + dy } : n;
+  };
+
+  const effectiveNodeMap = useMemo(() => {
+    const map = new Map<string, CanvasNode>();
+    for (const n of data.nodes) {
+      map.set(n.id, effectiveNode(n));
+    }
+    return map;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data.nodes, headingTops]);
+
+  const nodeMap = effectiveNodeMap;
 
   const commit = (next: PageCanvasData, pushUndo = true) => {
     if (pushUndo) setHistory((prev) => [...prev.slice(-24), dataRef.current]);
@@ -458,22 +647,68 @@ export function FreeWriteCanvas({
     if (!active) {
       setSelectedNodeId(null);
       setSelectedEdgeId(null);
+      setSelectedPathId(null);
+      setSelectedStrokeId(null);
       setEditingNodeId(null);
       setIconPickerOpen(false);
       setShapePickerOpen(false);
       setConnecting(null);
       setDragBend(null);
+      setDragStroke(null);
+      setDragPath(null);
+      setMarquee(null);
+      marqueeRef.current = null;
+      setSelectedMultiIds([]);
+      multiDragSnapshotRef.current = null;
       setActiveStroke(null);
+      setActivePenPath(null);
+      setDraggingPenHandle(null);
       setPendingIcon(null);
       setPendingShape(null);
     }
   }, [active]);
 
+  const finishPenPath = (closed = false) => {
+    const curPen = activePenPathRef.current;
+    if (!curPen || curPen.points.length < 2) {
+      setActivePenPath(null);
+      setDraggingPenHandle(null);
+      return;
+    }
+    const binding = bindHeadingAtY(curPen.points[0].y);
+    const completed: CanvasVectorPath = {
+      ...curPen,
+      closed,
+      ...binding,
+    };
+    const existingPaths = dataRef.current.paths || [];
+    commit({ ...dataRef.current, paths: [...existingPaths, completed] });
+    setSelectedPathId(completed.id);
+    setActivePenPath(null);
+    setDraggingPenHandle(null);
+  };
+
+  const undoPenPoint = () => {
+    setActivePenPath((prev) => {
+      if (!prev) return null;
+      if (prev.points.length <= 1) return null;
+      return { ...prev, points: prev.points.slice(0, -1) };
+    });
+  };
+
   useEffect(() => {
     if (!active) return;
     const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        target?.isContentEditable ||
+        Boolean(target?.closest?.('[contenteditable="true"]'))
+      ) {
+        return;
+      }
 
       const mod = e.ctrlKey || e.metaKey;
       if (mod && e.key.toLowerCase() === 'z') {
@@ -481,13 +716,36 @@ export function FreeWriteCanvas({
         handleUndo();
         return;
       }
+      if (e.key === 'Enter' && activePenPath) {
+        e.preventDefault();
+        finishPenPath(false);
+        return;
+      }
       if (e.key === 'Delete' || e.key === 'Backspace') {
-        if (selectedNodeId) {
+        if (selectedMultiRef.current.length > 0) {
+          e.preventDefault();
+          const delSet = new Set(selectedMultiRef.current);
+          const cur = dataRef.current;
+          commit({
+            ...cur,
+            nodes: cur.nodes.filter((n) => !delSet.has(n.id)),
+            edges: cur.edges.filter((ed) => !delSet.has(ed.id) && (!ed.fromId || !delSet.has(ed.fromId)) && (!ed.toId || !delSet.has(ed.toId))),
+            strokes: cur.strokes.filter((st) => !delSet.has(st.id)),
+            paths: (cur.paths || []).filter((vp) => !delSet.has(vp.id)),
+          });
+          setSelectedMultiIds([]);
+        } else if (selectedNodeId) {
           e.preventDefault();
           deleteNode(selectedNodeId);
         } else if (selectedEdgeId) {
           e.preventDefault();
           deleteEdge(selectedEdgeId);
+        } else if (selectedPathId) {
+          e.preventDefault();
+          deleteVectorPath(selectedPathId);
+        } else if (selectedStrokeId) {
+          e.preventDefault();
+          deleteStroke(selectedStrokeId);
         }
         return;
       }
@@ -495,11 +753,18 @@ export function FreeWriteCanvas({
         setTool('select');
         setSelectedNodeId(null);
         setSelectedEdgeId(null);
+        setSelectedPathId(null);
+        setSelectedStrokeId(null);
+        setSelectedMultiIds([]);
+        setMarquee(null);
+        marqueeRef.current = null;
         setIconPickerOpen(false);
         setShapePickerOpen(false);
         setPendingIcon(null);
         setPendingShape(null);
         setConnecting(null);
+        setActivePenPath(null);
+        setDraggingPenHandle(null);
         return;
       }
       const k = e.key.toLowerCase();
@@ -513,6 +778,7 @@ export function FreeWriteCanvas({
         else if (k === 'a') setTool('arrow');
         else if (k === 'b') setTool('bend_arrow');
         else if (k === 'p') setTool('pen');
+        else if (k === 'l') setTool('pencil');
       }
     };
     window.addEventListener('keydown', onKey);
@@ -530,7 +796,11 @@ export function FreeWriteCanvas({
         const file = imgItem.getAsFile();
         if (file) {
           e.preventDefault();
-          await uploadCanvasImage(file, 220, 220);
+          // Place pasted image cleanly inside current viewport rather than always at top y=220
+          const rect = layerRef.current?.getBoundingClientRect();
+          const dropY = rect ? Math.max(40, Math.round(window.innerHeight * 0.35 - rect.top)) : 220;
+          const dropX = rect ? Math.max(40, Math.round(Math.min(260, Math.max(40, rect.width * 0.25)))) : 180;
+          await uploadCanvasImage(file, dropX, dropY);
         }
       }
     };
@@ -546,6 +816,7 @@ export function FreeWriteCanvas({
     const res = await fetch('/api/upload', { method: 'POST', body: fd });
     const json = await res.json();
     if (!json?.url) return;
+    const binding = bindHeadingAtY(y);
     const newNode: CanvasNode = {
       id: makeId('cn'),
       type: 'image',
@@ -556,7 +827,7 @@ export function FreeWriteCanvas({
       imageUrl: json.url,
       color: 'ink',
       zIndex: dataRef.current.nodes.length + 1,
-      linkedHeadingId: resolveHeadingId ? resolveHeadingId(y) : null,
+      ...binding,
     };
     commit({ ...dataRef.current, nodes: [...dataRef.current.nodes, newNode] });
     setSelectedNodeId(newNode.id);
@@ -577,6 +848,67 @@ export function FreeWriteCanvas({
     const cur = dataRef.current;
     commit({ ...cur, edges: cur.edges.filter((e) => e.id !== id) });
     setSelectedEdgeId(null);
+  };
+
+  const deleteVectorPath = (id: string) => {
+    const cur = dataRef.current;
+    commit({ ...cur, paths: (cur.paths || []).filter((p) => p.id !== id) });
+    setSelectedPathId(null);
+  };
+
+  const updateVectorPath = (id: string, patch: Partial<CanvasVectorPath>, pushUndo = true) => {
+    const cur = dataRef.current;
+    commit(
+      { ...cur, paths: (cur.paths || []).map((p) => (p.id === id ? { ...p, ...patch } : p)) },
+      pushUndo
+    );
+  };
+
+  const duplicateVectorPath = (id: string) => {
+    const cur = dataRef.current;
+    const orig = (cur.paths || []).find((p) => p.id === id);
+    if (!orig) return;
+    const clone: CanvasVectorPath = {
+      ...orig,
+      id: makeId('vp'),
+      points: orig.points.map((pt) => ({
+        x: pt.x + 26,
+        y: pt.y + 26,
+        inX: pt.inX !== undefined ? pt.inX + 26 : undefined,
+        inY: pt.inY !== undefined ? pt.inY + 26 : undefined,
+        outX: pt.outX !== undefined ? pt.outX + 26 : undefined,
+        outY: pt.outY !== undefined ? pt.outY + 26 : undefined,
+      })),
+    };
+    commit({ ...cur, paths: [...(cur.paths || []), clone] });
+    setSelectedPathId(clone.id);
+  };
+
+  const deleteStroke = (id: string) => {
+    const cur = dataRef.current;
+    commit({ ...cur, strokes: cur.strokes.filter((st) => st.id !== id) });
+    setSelectedStrokeId(null);
+  };
+
+  const updateStroke = (id: string, patch: Partial<CanvasStroke>, pushUndo = true) => {
+    const cur = dataRef.current;
+    commit(
+      { ...cur, strokes: cur.strokes.map((st) => (st.id === id ? { ...st, ...patch } : st)) },
+      pushUndo
+    );
+  };
+
+  const duplicateStroke = (id: string) => {
+    const cur = dataRef.current;
+    const orig = cur.strokes.find((st) => st.id === id);
+    if (!orig) return;
+    const clone: CanvasStroke = {
+      ...orig,
+      id: makeId('st'),
+      points: orig.points.map(([px, py]) => [px + 24, py + 24] as [number, number]),
+    };
+    commit({ ...cur, strokes: [...cur.strokes, clone] });
+    setSelectedStrokeId(clone.id);
   };
 
   const duplicateNode = (id: string) => {
@@ -610,7 +942,7 @@ export function FreeWriteCanvas({
       sticky: { w: 185, h: 120, text: 'Note…', fill: true },
       rect: { w: 164, h: 78, text: 'Box', fill: true },
       pill: { w: 164, h: 64, text: 'Start / End', fill: true },
-      ellipse: { w: 140, h: 86, text: 'Node', fill: true },
+      ellipse: { w: 112, h: 112, text: 'Node', fill: true },
       diamond: { w: 136, h: 102, text: 'Decision?', fill: true },
       triangle: { w: 136, h: 108, text: 'Step', fill: true },
       parallelogram: { w: 176, h: 76, text: 'Input / Output', fill: true },
@@ -626,6 +958,7 @@ export function FreeWriteCanvas({
     };
     const cfg = defaults[type];
     const nodeY = Math.max(12, Math.round(y - cfg.h / 2));
+    const binding = bindHeadingAtY(nodeY);
     const node: CanvasNode = {
       id: makeId('cn'),
       type,
@@ -640,7 +973,7 @@ export function FreeWriteCanvas({
       dashed: cfg.dashed,
       strokeWidth: 2,
       zIndex: type === 'frame' ? 2 : dataRef.current.nodes.length + 10,
-      linkedHeadingId: resolveHeadingId ? resolveHeadingId(nodeY) : null,
+      ...binding,
     };
     commit({ ...dataRef.current, nodes: [...dataRef.current.nodes, node] });
     setSelectedNodeId(node.id);
@@ -660,6 +993,8 @@ export function FreeWriteCanvas({
     const pt = getLocalCoords(e.clientX, e.clientY);
     setSelectedNodeId(null);
     setSelectedEdgeId(null);
+    setSelectedPathId(null);
+    setSelectedStrokeId(null);
     setEditingNodeId(null);
     setIconPickerOpen(false);
     setShapePickerOpen(false);
@@ -672,146 +1007,459 @@ export function FreeWriteCanvas({
       createShapeAt(pendingShape, pt.x, pt.y);
       return;
     }
+    if (tool === 'pencil') {
+      const binding = bindHeadingAtY(pt.y);
+      setActiveStroke({
+        id: makeId('st'),
+        points: [[Math.round(pt.x), Math.round(pt.y)]],
+        color: defaultColor,
+        width: pencilWidth,
+        ...binding,
+      });
+      return;
+    }
     if (tool === 'pen') {
-      e.currentTarget.setPointerCapture(e.pointerId);
-      setActiveStroke({ id: makeId('st'), points: [[pt.x, pt.y]], color: defaultColor, width: 2.5 });
+      const rx = Math.round(pt.x);
+      const ry = Math.round(pt.y);
+      setPenCursorPt({ x: rx, y: ry });
+      const curPen = activePenPathRef.current;
+      if (curPen && curPen.points.length >= 2) {
+        const first = curPen.points[0];
+        if (Math.hypot(rx - first.x, ry - first.y) <= 18) {
+          finishPenPath(true);
+          return;
+        }
+      }
+      if (curPen && curPen.points.length >= 1) {
+        const nextIdx = curPen.points.length;
+        const nextPath: CanvasVectorPath = {
+          ...curPen,
+          points: [...curPen.points, { x: rx, y: ry }],
+        };
+        activePenPathRef.current = nextPath;
+        setActivePenPath(nextPath);
+        draggingPenHandleRef.current = { mode: 'new', idx: nextIdx };
+        setDraggingPenHandle({ mode: 'new', idx: nextIdx });
+      } else {
+        const binding = bindHeadingAtY(ry);
+        const startPath: CanvasVectorPath = {
+          id: makeId('vp'),
+          points: [{ x: rx, y: ry }],
+          closed: false,
+          color: defaultColor,
+          fill: false,
+          strokeWidth: pencilWidth,
+          ...binding,
+        };
+        activePenPathRef.current = startPath;
+        setActivePenPath(startPath);
+        draggingPenHandleRef.current = { mode: 'new', idx: 0 };
+        setDraggingPenHandle({ mode: 'new', idx: 0 });
+      }
       return;
     }
     if (tool === 'arrow' || tool === 'bend_arrow') {
-      e.currentTarget.setPointerCapture(e.pointerId);
-      setConnecting({
+      e.preventDefault();
+      const conn = {
         x1: pt.x,
         y1: pt.y,
         x2: pt.x,
         y2: pt.y,
         bendable: tool === 'bend_arrow',
-      });
+      };
+      connectingRef.current = conn;
+      setConnecting(conn);
       return;
     }
     if (tool !== 'select') {
       createShapeAt(tool, pt.x, pt.y);
+      return;
     }
+    e.preventDefault();
+    setSelectedMultiIds([]);
+    const mq = { x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y };
+    marqueeRef.current = mq;
+    setMarquee(mq);
   };
 
-  const handleGlobalPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+  // Hold-click-drag marquee box selection works anywhere inside the canvas wrapper when tool === 'select'
+  useEffect(() => {
     if (!active) return;
-    const pt = getLocalCoords(e.clientX, e.clientY);
-
-    if (dragBend) {
-      updateEdge(dragBend.edgeId, { style: 'bendable', bendX: Math.round(pt.x), bendY: Math.round(pt.y) }, false);
-      return;
-    }
-
-    if (dragNode) {
-      const nx = Math.max(4, Math.round(dragNode.origX + (pt.x - dragNode.startX)));
-      const ny = Math.max(4, Math.round(dragNode.origY + (pt.y - dragNode.startY)));
-      updateNode(dragNode.id, { x: nx, y: ny }, false);
-      return;
-    }
-
-    if (resizeNode) {
-      const nw = Math.max(44, Math.round(resizeNode.origW + (pt.x - resizeNode.startX)));
-      const nh = Math.max(32, Math.round(resizeNode.origH + (pt.y - resizeNode.startY)));
-      updateNode(resizeNode.id, { w: nw, h: nh }, false);
-      return;
-    }
-
-    if (activeStroke) {
-      setActiveStroke((prev) =>
-        prev ? { ...prev, points: [...prev.points, [Math.round(pt.x), Math.round(pt.y)]] } : null
-      );
-      return;
-    }
-
-    if (connecting) {
-      let hoverNodeId: string | undefined;
-      let hoverSide: PortSide | undefined;
-      let tx = pt.x;
-      let ty = pt.y;
-      for (const n of data.nodes) {
-        if (n.id === connecting.fromId) continue;
-        if (pt.x >= n.x - 16 && pt.x <= n.x + n.w + 16 && pt.y >= n.y - 16 && pt.y <= n.y + n.h + 16) {
-          hoverNodeId = n.id;
-          hoverSide = nearestPort(n, pt.x, pt.y);
-          const snap = getPortPoint(n, hoverSide);
-          tx = snap.x;
-          ty = snap.y;
-          break;
-        }
+    const onWinDown = (e: PointerEvent) => {
+      if (e.button !== 0 || toolRef.current !== 'select' || !layerRef.current) return;
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      const parentWrap = layerRef.current.parentElement;
+      if (!parentWrap || !parentWrap.contains(target)) return;
+      if (
+        target.closest(
+          'button, a, input, textarea, select, [contenteditable="true"], [data-block-row="true"], [role="button"], .ont-dropdown, .surface-elevated, [data-node-card="true"]'
+        )
+      ) {
+        return;
       }
-      setConnecting((prev) =>
-        prev ? { ...prev, x2: tx, y2: ty, hoverNodeId, hoverSide } : null
-      );
-    }
-  };
+      const rect = layerRef.current.getBoundingClientRect();
+      if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) return;
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      setSelectedNodeId(null);
+      setSelectedEdgeId(null);
+      setSelectedPathId(null);
+      setSelectedStrokeId(null);
+      setEditingNodeId(null);
+      setSelectedMultiIds([]);
+      const mq = { x1: x, y1: y, x2: x, y2: y };
+      marqueeRef.current = mq;
+      setMarquee(mq);
+    };
+    window.addEventListener('pointerdown', onWinDown);
+    return () => window.removeEventListener('pointerdown', onWinDown);
+  }, [active]);
 
-  const handleGlobalPointerUp = () => {
-    if (dragBend) setDragBend(null);
-    if (dragNode) {
-      if (resolveHeadingId) {
-        const curNode = dataRef.current.nodes.find((n) => n.id === dragNode.id);
-        if (curNode) {
-          const nextHeadingId = resolveHeadingId(curNode.y);
-          if (curNode.linkedHeadingId !== nextHeadingId) {
-            updateNode(curNode.id, { linkedHeadingId: nextHeadingId }, false);
+  // CRITICAL: Window-level pointer listeners so dragging Pen Bezier handles, anchors, arrows,
+  // shapes, or nodes NEVER drops events when moving outside the 9px handle or div layer!
+  useEffect(() => {
+    if (!active) return;
+
+    const onWinMove = (e: PointerEvent) => {
+      const pt = getLocalCoords(e.clientX, e.clientY);
+      const rx = Math.round(pt.x);
+      const ry = Math.round(pt.y);
+
+      if (toolRef.current === 'pen') {
+        setPenCursorPt({ x: rx, y: ry });
+      }
+
+      const dph = draggingPenHandleRef.current;
+      if (dph) {
+        if (dph.mode === 'new' && activePenPathRef.current) {
+          setActivePenPath((prev) => {
+            if (!prev) return null;
+            const pts = prev.points.map((p, i) => {
+              if (i !== dph.idx) return p;
+              const dx = rx - p.x;
+              const dy = ry - p.y;
+              if (Math.hypot(dx, dy) < 3) return { x: p.x, y: p.y };
+              return { ...p, outX: rx, outY: ry, inX: p.x - dx, inY: p.y - dy };
+            });
+            const updated = { ...prev, points: pts };
+            activePenPathRef.current = updated;
+            return updated;
+          });
+        } else if (dph.pathId) {
+          const curPath = (dataRef.current.paths || []).find((p) => p.id === dph.pathId);
+          if (curPath) {
+            const dyShift = getPathDeltaY(curPath);
+            const adjY = ry - dyShift;
+            const pts: CanvasPathPoint[] = curPath.points.map((p, i) => {
+              if (i !== dph.idx) return p;
+              if (dph.mode === 'anchor') {
+                const dx = rx - p.x;
+                const dy = adjY - p.y;
+                return {
+                  x: rx,
+                  y: adjY,
+                  inX: p.inX !== undefined ? p.inX + dx : undefined,
+                  inY: p.inY !== undefined ? p.inY + dy : undefined,
+                  outX: p.outX !== undefined ? p.outX + dx : undefined,
+                  outY: p.outY !== undefined ? p.outY + dy : undefined,
+                };
+              }
+              if (dph.mode === 'in') return { ...p, inX: rx, inY: adjY };
+              return { ...p, outX: rx, outY: adjY };
+            });
+            updateVectorPath(curPath.id, { points: pts }, false);
           }
         }
+        return;
       }
-      setDragNode(null);
-    }
-    if (resizeNode) setResizeNode(null);
 
-    if (activeStroke) {
-      if (activeStroke.points.length >= 2) {
-        commit({ ...dataRef.current, strokes: [...dataRef.current.strokes, activeStroke] });
+      const db = dragBendRef.current;
+      if (db) {
+        updateEdge(db.edgeId, { style: 'bendable', bendX: rx, bendY: ry }, false);
+        return;
       }
-      setActiveStroke(null);
-    }
 
-    if (connecting) {
-      const dist = Math.hypot(connecting.x2 - connecting.x1, connecting.y2 - connecting.y1);
-      const midX = Math.round((connecting.x1 + connecting.x2) / 2);
-      const midY = Math.round((connecting.y1 + connecting.y2) / 2);
-      const isBend = Boolean(connecting.bendable);
-
-      if (connecting.fromId && connecting.hoverNodeId && connecting.hoverNodeId !== connecting.fromId) {
-        const edge: CanvasEdge = {
-          id: makeId('ed'),
-          fromId: connecting.fromId,
-          fromSide: connecting.fromSide || 'right',
-          toId: connecting.hoverNodeId,
-          toSide: connecting.hoverSide || 'left',
-          style: isBend ? 'bendable' : 'curved',
-          bendX: isBend ? midX : undefined,
-          bendY: isBend ? midY - 65 : undefined,
-          arrowEnd: true,
-          color: defaultColor,
-          strokeWidth: 2,
-        };
-        commit({ ...dataRef.current, edges: [...dataRef.current.edges, edge] });
-        setSelectedEdgeId(edge.id);
-        setSelectedNodeId(null);
-      } else if (dist > 18) {
-        const edge: CanvasEdge = {
-          id: makeId('ed'),
-          x1: connecting.x1,
-          y1: connecting.y1,
-          x2: connecting.x2,
-          y2: connecting.y2,
-          style: isBend ? 'bendable' : 'straight',
-          bendX: isBend ? midX : undefined,
-          bendY: isBend ? midY - 65 : undefined,
-          arrowEnd: true,
-          color: defaultColor,
-          strokeWidth: 2,
-        };
-        commit({ ...dataRef.current, edges: [...dataRef.current.edges, edge] });
-        setSelectedEdgeId(edge.id);
-        setSelectedNodeId(null);
+      const mq = marqueeRef.current;
+      if (mq) {
+        const nextMq = { ...mq, x2: pt.x, y2: pt.y };
+        marqueeRef.current = nextMq;
+        setMarquee(nextMq);
+        const minX = Math.min(nextMq.x1, nextMq.x2);
+        const maxX = Math.max(nextMq.x1, nextMq.x2);
+        const minY = Math.min(nextMq.y1, nextMq.y2);
+        const maxY = Math.max(nextMq.y1, nextMq.y2);
+        if (maxX - minX > 6 || maxY - minY > 6) {
+          const hits: string[] = [];
+          const cur = dataRef.current;
+          for (const n of cur.nodes) {
+            if (n.x + n.w >= minX && n.x <= maxX && n.y + n.h >= minY && n.y <= maxY) hits.push(n.id);
+          }
+          for (const st of cur.strokes) {
+            if (st.points.some(([px, py]) => px >= minX && px <= maxX && py >= minY && py <= maxY)) hits.push(st.id);
+          }
+          for (const vp of cur.paths || []) {
+            if (vp.points.some((p) => p.x >= minX && p.x <= maxX && p.y >= minY && p.y <= maxY)) hits.push(vp.id);
+          }
+          for (const ed of cur.edges) {
+            const ex1 = ed.x1 ?? 0, ey1 = ed.y1 ?? 0, ex2 = ed.x2 ?? 0, ey2 = ed.y2 ?? 0;
+            if (!ed.fromId && Math.max(ex1, ex2) >= minX && Math.min(ex1, ex2) <= maxX && Math.max(ey1, ey2) >= minY && Math.min(ey1, ey2) <= maxY) {
+              hits.push(ed.id);
+            }
+          }
+          setSelectedMultiIds(hits);
+        }
+        return;
       }
-      setConnecting(null);
-    }
-  };
+
+      const mds = multiDragSnapshotRef.current;
+      if (mds) {
+        const dx = Math.round(pt.x - mds.startX);
+        const dy = Math.round(pt.y - mds.startY);
+        const cur = dataRef.current;
+        commit(
+          {
+            ...cur,
+            nodes: cur.nodes.map((n) =>
+              mds.nodes[n.id] ? { ...n, x: Math.max(4, mds.nodes[n.id].x + dx), y: Math.max(4, mds.nodes[n.id].y + dy) } : n
+            ),
+            strokes: cur.strokes.map((st) =>
+              mds.strokes[st.id] ? { ...st, points: mds.strokes[st.id].map(([px, py]) => [px + dx, py + dy] as [number, number]) } : st
+            ),
+            paths: (cur.paths || []).map((vp) =>
+              mds.paths[vp.id]
+                ? {
+                    ...vp,
+                    points: mds.paths[vp.id].map((p) => ({
+                      x: p.x + dx,
+                      y: p.y + dy,
+                      inX: p.inX !== undefined ? p.inX + dx : undefined,
+                      inY: p.inY !== undefined ? p.inY + dy : undefined,
+                      outX: p.outX !== undefined ? p.outX + dx : undefined,
+                      outY: p.outY !== undefined ? p.outY + dy : undefined,
+                    })),
+                  }
+                : vp
+            ),
+          },
+          false
+        );
+        return;
+      }
+
+      const dn = dragNodeRef.current;
+      if (dn) {
+        const nx = Math.max(4, Math.round(dn.origX + (pt.x - dn.startX)));
+        const ny = Math.max(4, Math.round(dn.origY + (pt.y - dn.startY)));
+        updateNode(dn.id, { x: nx, y: ny }, false);
+        return;
+      }
+
+      const ds = dragStrokeRef.current;
+      if (ds) {
+        const dx = Math.round(pt.x - ds.startX);
+        const dy = Math.round(pt.y - ds.startY);
+        const movedPts = ds.origPoints.map(([px, py]) => [px + dx, py + dy] as [number, number]);
+        updateStroke(ds.id, { points: movedPts }, false);
+        return;
+      }
+
+      const dp = dragPathRef.current;
+      if (dp) {
+        const dx = Math.round(pt.x - dp.startX);
+        const dy = Math.round(pt.y - dp.startY);
+        const movedPts: CanvasPathPoint[] = dp.origPoints.map((p) => ({
+          x: p.x + dx,
+          y: p.y + dy,
+          inX: p.inX !== undefined ? p.inX + dx : undefined,
+          inY: p.inY !== undefined ? p.inY + dy : undefined,
+          outX: p.outX !== undefined ? p.outX + dx : undefined,
+          outY: p.outY !== undefined ? p.outY + dy : undefined,
+        }));
+        updateVectorPath(dp.id, { points: movedPts }, false);
+        return;
+      }
+
+      const rn = resizeNodeRef.current;
+      if (rn) {
+        const rawW = Math.max(40, Math.round(rn.origW + (pt.x - rn.startX)));
+        const rawH = Math.max(32, Math.round(rn.origH + (pt.y - rn.startY)));
+        const target = dataRef.current.nodes.find((n) => n.id === rn.id);
+        if (target?.type === 'ellipse' && !e.shiftKey) {
+          const side = Math.max(rawW, rawH);
+          updateNode(rn.id, { w: side, h: side }, false);
+        } else {
+          updateNode(rn.id, { w: rawW, h: rawH }, false);
+        }
+        return;
+      }
+
+      if (activeStrokeRef.current) {
+        setActiveStroke((prev) =>
+          prev ? { ...prev, points: [...prev.points, [rx, ry]] } : null
+        );
+        return;
+      }
+
+      const conn = connectingRef.current;
+      if (conn) {
+        let hoverNodeId: string | undefined;
+        let hoverSide: PortSide | undefined;
+        let tx = pt.x;
+        let ty = pt.y;
+        const tops = headingTopsRef.current;
+        for (const rawNode of dataRef.current.nodes) {
+          if (rawNode.id === conn.fromId) continue;
+          const dy =
+            rawNode.linkedHeadingId && rawNode.headingOffsetY != null && tops && tops[rawNode.linkedHeadingId] !== undefined
+              ? tops[rawNode.linkedHeadingId] + rawNode.headingOffsetY - rawNode.y
+              : 0;
+          const n = dy ? { ...rawNode, y: rawNode.y + dy } : rawNode;
+          if (pt.x >= n.x - 16 && pt.x <= n.x + n.w + 16 && pt.y >= n.y - 16 && pt.y <= n.y + n.h + 16) {
+            hoverNodeId = n.id;
+            hoverSide = nearestPort(n, pt.x, pt.y);
+            const snap = getPortPoint(n, hoverSide);
+            tx = snap.x;
+            ty = snap.y;
+            break;
+          }
+        }
+        setConnecting((prev) =>
+          prev ? { ...prev, x2: tx, y2: ty, hoverNodeId, hoverSide } : null
+        );
+      }
+    };
+
+    const onWinUp = () => {
+      if (draggingPenHandleRef.current) {
+        const dph = draggingPenHandleRef.current;
+        if (dph.pathId) {
+          const curPath = (dataRef.current.paths || []).find((p) => p.id === dph.pathId);
+          if (curPath && curPath.points[0]) {
+            const binding = bindHeadingAtY(curPath.points[0].y);
+            updateVectorPath(curPath.id, binding, false);
+          }
+        }
+        draggingPenHandleRef.current = null;
+        setDraggingPenHandle(null);
+      }
+      if (dragBendRef.current) {
+        dragBendRef.current = null;
+        setDragBend(null);
+      }
+      if (marqueeRef.current) {
+        marqueeRef.current = null;
+        setMarquee(null);
+      }
+      if (multiDragSnapshotRef.current) {
+        multiDragSnapshotRef.current = null;
+      }
+      if (dragNodeRef.current) {
+        const curNode = dataRef.current.nodes.find((n) => n.id === dragNodeRef.current!.id);
+        if (curNode) {
+          const binding = bindHeadingAtY(curNode.y);
+          updateNode(curNode.id, binding, false);
+        }
+        dragNodeRef.current = null;
+        setDragNode(null);
+      }
+      if (dragStrokeRef.current) {
+        const curStroke = dataRef.current.strokes.find((st) => st.id === dragStrokeRef.current!.id);
+        if (curStroke && curStroke.points.length) {
+          const binding = bindHeadingAtY(curStroke.points[0][1]);
+          updateStroke(curStroke.id, binding, false);
+        }
+        dragStrokeRef.current = null;
+        setDragStroke(null);
+      }
+      if (dragPathRef.current) {
+        const curPath = (dataRef.current.paths || []).find((p) => p.id === dragPathRef.current!.id);
+        if (curPath && curPath.points.length) {
+          const binding = bindHeadingAtY(curPath.points[0].y);
+          updateVectorPath(curPath.id, binding, false);
+        }
+        dragPathRef.current = null;
+        setDragPath(null);
+      }
+      if (resizeNodeRef.current) {
+        resizeNodeRef.current = null;
+        setResizeNode(null);
+      }
+
+      if (activeStrokeRef.current) {
+        const finished = activeStrokeRef.current;
+        if (finished.points.length >= 2) {
+          const binding = bindHeadingAtY(finished.points[0][1]);
+          const savedStroke = { ...finished, ...binding };
+          commit({
+            ...dataRef.current,
+            strokes: [...dataRef.current.strokes, savedStroke],
+          });
+          setSelectedStrokeId(savedStroke.id);
+        }
+        activeStrokeRef.current = null;
+        setActiveStroke(null);
+      }
+
+      if (connectingRef.current) {
+        const conn = connectingRef.current;
+        const dist = Math.hypot(conn.x2 - conn.x1, conn.y2 - conn.y1);
+        const midX = Math.round((conn.x1 + conn.x2) / 2);
+        const midY = Math.round((conn.y1 + conn.y2) / 2);
+        const isBend = Boolean(conn.bendable);
+
+        if (conn.fromId && conn.hoverNodeId && conn.hoverNodeId !== conn.fromId) {
+          const edge: CanvasEdge = {
+            id: makeId('ed'),
+            fromId: conn.fromId,
+            fromSide: conn.fromSide || 'right',
+            toId: conn.hoverNodeId,
+            toSide: conn.hoverSide || 'left',
+            style: isBend ? 'bendable' : 'curved',
+            bendX: isBend ? midX : undefined,
+            bendY: isBend ? midY - 65 : undefined,
+            arrowEnd: true,
+            color: defaultColor,
+            strokeWidth: 2,
+          };
+          commit({ ...dataRef.current, edges: [...dataRef.current.edges, edge] });
+          setSelectedEdgeId(edge.id);
+          setSelectedNodeId(null);
+        } else if (dist > 18) {
+          const binding = bindHeadingAtY(Math.min(conn.y1, conn.y2));
+          const edge: CanvasEdge = {
+            id: makeId('ed'),
+            x1: conn.x1,
+            y1: conn.y1,
+            x2: conn.x2,
+            y2: conn.y2,
+            style: isBend ? 'bendable' : 'straight',
+            bendX: isBend ? midX : undefined,
+            bendY: isBend ? midY - 65 : undefined,
+            arrowEnd: true,
+            color: defaultColor,
+            strokeWidth: 2,
+            ...binding,
+          };
+          commit({ ...dataRef.current, edges: [...dataRef.current.edges, edge] });
+          setSelectedEdgeId(edge.id);
+          setSelectedNodeId(null);
+        }
+        connectingRef.current = null;
+        setConnecting(null);
+      }
+    };
+
+    window.addEventListener('pointermove', onWinMove);
+    window.addEventListener('pointerup', onWinUp);
+    window.addEventListener('pointercancel', onWinUp);
+    return () => {
+      window.removeEventListener('pointermove', onWinMove);
+      window.removeEventListener('pointerup', onWinUp);
+      window.removeEventListener('pointercancel', onWinUp);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, defaultColor]);
 
   const startPortConnect = (e: React.PointerEvent, node: CanvasNode, side: PortSide) => {
     e.stopPropagation();
@@ -859,20 +1507,42 @@ export function FreeWriteCanvas({
   const visibleEdges = useMemo(
     () =>
       data.edges.filter((e) => {
+        if (e.linkedHeadingId && hiddenHeadingIds?.has(e.linkedHeadingId)) return false;
         if (e.fromId && !visibleNodeIds.has(e.fromId)) return false;
         if (e.toId && !visibleNodeIds.has(e.toId)) return false;
         return true;
       }),
-    [data.edges, visibleNodeIds]
+    [data.edges, visibleNodeIds, hiddenHeadingIds]
+  );
+
+  const visibleStrokes = useMemo(
+    () => data.strokes.filter((st) => !(st.linkedHeadingId && hiddenHeadingIds?.has(st.linkedHeadingId))),
+    [data.strokes, hiddenHeadingIds]
+  );
+
+  const visiblePaths = useMemo(
+    () => (data.paths || []).filter((p) => !(p.linkedHeadingId && hiddenHeadingIds?.has(p.linkedHeadingId))),
+    [data.paths, hiddenHeadingIds]
   );
 
   const selectedNode = selectedNodeId ? nodeMap.get(selectedNodeId) : undefined;
   const selectedEdge = selectedEdgeId ? data.edges.find((e) => e.id === selectedEdgeId) : undefined;
+  const selectedPath = selectedPathId ? (data.paths || []).find((p) => p.id === selectedPathId) : undefined;
+  const selectedStroke = selectedStrokeId ? data.strokes.find((st) => st.id === selectedStrokeId) : undefined;
+
+  const isDrawToolActive =
+    active &&
+    (tool !== 'select' ||
+      Boolean(pendingIcon) ||
+      Boolean(pendingShape) ||
+      Boolean(connecting) ||
+      Boolean(activePenPath) ||
+      Boolean(draggingPenHandle));
 
   const cursorClass =
     !active
       ? ''
-      : tool === 'pen' || tool === 'arrow' || tool === 'bend_arrow'
+      : tool === 'pen' || tool === 'pencil' || tool === 'arrow' || tool === 'bend_arrow'
       ? 'cursor-crosshair'
       : tool !== 'select' || pendingIcon || pendingShape
       ? 'cursor-cell'
@@ -886,8 +1556,11 @@ export function FreeWriteCanvas({
         ref={layerRef}
         data-canvas-bg="true"
         onPointerDown={handleLayerPointerDown}
-        onPointerMove={handleGlobalPointerMove}
-        onPointerUp={handleGlobalPointerUp}
+        onDoubleClick={() => {
+          if (tool === 'pen' && activePenPath && activePenPath.points.length >= 2) {
+            finishPenPath(false);
+          }
+        }}
         onDragOver={(e) => {
           if (active) e.preventDefault();
         }}
@@ -901,7 +1574,7 @@ export function FreeWriteCanvas({
           }
         }}
         className={`absolute inset-0 z-10 overflow-visible ${cursorClass} ${
-          active ? 'pointer-events-auto' : 'pointer-events-none'
+          isDrawToolActive ? 'pointer-events-auto' : 'pointer-events-none'
         }`}
         style={{ minHeight: `${Math.max(820, canvasExtent.h)}px` }}
       >
@@ -913,33 +1586,124 @@ export function FreeWriteCanvas({
           style={{ minWidth: '100%', minHeight: `${Math.max(820, canvasExtent.h)}px` }}
         >
           <defs>
-            {COLOR_KEYS.map((ck) => (
-              <marker
-                key={ck}
-                id={`arrow-end-${ck}`}
-                viewBox="0 0 12 12"
-                refX="10"
-                refY="6"
-                markerWidth="7"
-                markerHeight="7"
-                orient="auto-start-reverse"
-              >
-                <path d="M 1 1.5 L 10.5 6 L 1 10.5 L 3.2 6 z" fill={COLOR_STYLES[ck].stroke} />
-              </marker>
-            ))}
+            {Array.from(
+              new Set([
+                ...COLOR_KEYS,
+                defaultColor,
+                ...data.edges.map((ed) => ed.color || 'amber'),
+              ])
+            ).map((ck) => {
+              const resolved = resolveCanvasColor(ck === 'none' ? 'ink' : ck);
+              return (
+                <marker
+                  key={ck}
+                  id={markerIdForColor(ck)}
+                  viewBox="0 0 12 12"
+                  refX="10"
+                  refY="6"
+                  markerWidth="7"
+                  markerHeight="7"
+                  orient="auto-start-reverse"
+                >
+                  <path d="M 1 1.5 L 10.5 6 L 1 10.5 L 3.2 6 z" fill={resolved.stroke} />
+                </marker>
+              );
+            })}
           </defs>
 
-          {data.strokes.map((st) => (
-            <path
-              key={st.id}
-              d={strokeToPath(st.points)}
-              fill="none"
-              stroke={COLOR_STYLES[st.color]?.stroke || '#E8A84B'}
-              strokeWidth={st.width || 2.5}
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          ))}
+          {visibleStrokes.map((st) => {
+            const dy = getStrokeDeltaY(st);
+            const pts = dy ? st.points.map(([px, py]) => [px, py + dy] as [number, number]) : st.points;
+            const d = strokeToPath(pts);
+            const isSel = active && (selectedStrokeId === st.id || selectedMultiIds.includes(st.id));
+            let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+            if (isSel && pts.length) {
+              for (const [px, py] of pts) {
+                if (px < minX) minX = px;
+                if (py < minY) minY = py;
+                if (px > maxX) maxX = px;
+                if (py > maxY) maxY = py;
+              }
+            }
+            const startMove = (e: React.PointerEvent) => {
+              e.preventDefault();
+              e.stopPropagation();
+              const pt = getLocalCoords(e.clientX, e.clientY);
+              if (selectedMultiRef.current.includes(st.id) && selectedMultiRef.current.length > 1) {
+                const cur = dataRef.current;
+                const nodesMap: Record<string, { x: number; y: number }> = {};
+                const strokesMap: Record<string, Array<[number, number]>> = {};
+                const pathsMap: Record<string, CanvasPathPoint[]> = {};
+                for (const id of selectedMultiRef.current) {
+                  const n = cur.nodes.find((x) => x.id === id);
+                  if (n) nodesMap[id] = { x: n.x, y: n.y };
+                  const s = cur.strokes.find((x) => x.id === id);
+                  if (s) strokesMap[id] = s.points.map(([px, py]) => [px, py] as [number, number]);
+                  const p = (cur.paths || []).find((x) => x.id === id);
+                  if (p) pathsMap[id] = p.points.map((pp) => ({ ...pp }));
+                }
+                multiDragSnapshotRef.current = { startX: pt.x, startY: pt.y, nodes: nodesMap, strokes: strokesMap, paths: pathsMap };
+                setHistory((prev) => [...prev.slice(-24), cur]);
+                return;
+              }
+              setSelectedMultiIds([]);
+              setSelectedStrokeId(st.id);
+              setSelectedNodeId(null);
+              setSelectedEdgeId(null);
+              setSelectedPathId(null);
+              setHistory((prev) => [...prev.slice(-24), dataRef.current]);
+              const ds = {
+                id: st.id,
+                startX: pt.x,
+                startY: pt.y,
+                origPoints: st.points.map(([px, py]) => [px, py] as [number, number]),
+              };
+              dragStrokeRef.current = ds;
+              setDragStroke(ds);
+            };
+            return (
+              <g key={st.id}>
+                {active ? (
+                  <path
+                    d={d}
+                    fill="none"
+                    stroke="rgba(0,0,0,0.001)"
+                    strokeWidth={Math.max(22, (st.width || 2.5) + 16)}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    pointerEvents="stroke"
+                    className="pointer-events-auto cursor-move touch-none"
+                    onPointerDown={startMove}
+                  />
+                ) : null}
+                <path
+                  d={d}
+                  fill="none"
+                  stroke={resolveCanvasColor(st.color).stroke}
+                  strokeWidth={(st.width || 2.5) + (isSel ? 0.8 : 0)}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  pointerEvents="none"
+                  className={isSel ? 'drop-shadow-[0_0_8px_rgba(232,168,75,0.45)]' : ''}
+                />
+                {isSel && Number.isFinite(minX) ? (
+                  <rect
+                    x={minX - 8}
+                    y={minY - 8}
+                    width={Math.max(20, maxX - minX + 16)}
+                    height={Math.max(20, maxY - minY + 16)}
+                    rx={8}
+                    fill="rgba(232,168,75,0.06)"
+                    stroke="var(--accent)"
+                    strokeWidth={1.4}
+                    strokeDasharray="5 4"
+                    className="print-hide pointer-events-auto cursor-move"
+                    onPointerDown={startMove}
+                  />
+                ) : null}
+              </g>
+            );
+          })}
           {activeStroke ? (
             <path
               d={strokeToPath(activeStroke.points)}
@@ -951,9 +1715,283 @@ export function FreeWriteCanvas({
             />
           ) : null}
 
+          {/* Bezier Vector Paths (Adobe Illustrator-style Pen Tool) */}
+          {visiblePaths.map((vp) => {
+            const cs = resolveCanvasColor(vp.color === 'none' ? 'ink' : vp.color || 'amber');
+            const dy = getPathDeltaY(vp);
+            const shiftedVp: CanvasVectorPath = dy
+              ? {
+                  ...vp,
+                  points: vp.points.map((pt) => ({
+                    x: pt.x,
+                    y: pt.y + dy,
+                    inX: pt.inX,
+                    inY: pt.inY !== undefined ? pt.inY + dy : undefined,
+                    outX: pt.outX,
+                    outY: pt.outY !== undefined ? pt.outY + dy : undefined,
+                  })),
+                }
+              : vp;
+            const d = vectorPathToD(shiftedVp);
+            const isSel = active && (selectedPathId === vp.id || selectedMultiIds.includes(vp.id));
+            let pMinX = Infinity, pMinY = Infinity, pMaxX = -Infinity, pMaxY = -Infinity;
+            if (isSel && shiftedVp.points.length) {
+              for (const pt of shiftedVp.points) {
+                for (const [cx, cy] of [
+                  [pt.x, pt.y],
+                  ...(pt.inX !== undefined && pt.inY !== undefined ? [[pt.inX, pt.inY]] : []),
+                  ...(pt.outX !== undefined && pt.outY !== undefined ? [[pt.outX, pt.outY]] : []),
+                ]) {
+                  if (cx < pMinX) pMinX = cx;
+                  if (cy < pMinY) pMinY = cy;
+                  if (cx > pMaxX) pMaxX = cx;
+                  if (cy > pMaxY) pMaxY = cy;
+                }
+              }
+            }
+            const startMovePath = (e: React.PointerEvent) => {
+              e.preventDefault();
+              e.stopPropagation();
+              const pt = getLocalCoords(e.clientX, e.clientY);
+              if (selectedMultiRef.current.includes(vp.id) && selectedMultiRef.current.length > 1) {
+                const cur = dataRef.current;
+                const nodesMap: Record<string, { x: number; y: number }> = {};
+                const strokesMap: Record<string, Array<[number, number]>> = {};
+                const pathsMap: Record<string, CanvasPathPoint[]> = {};
+                for (const id of selectedMultiRef.current) {
+                  const n = cur.nodes.find((x) => x.id === id);
+                  if (n) nodesMap[id] = { x: n.x, y: n.y };
+                  const s = cur.strokes.find((x) => x.id === id);
+                  if (s) strokesMap[id] = s.points.map(([px, py]) => [px, py] as [number, number]);
+                  const p = (cur.paths || []).find((x) => x.id === id);
+                  if (p) pathsMap[id] = p.points.map((pp) => ({ ...pp }));
+                }
+                multiDragSnapshotRef.current = { startX: pt.x, startY: pt.y, nodes: nodesMap, strokes: strokesMap, paths: pathsMap };
+                setHistory((prev) => [...prev.slice(-24), cur]);
+                return;
+              }
+              setSelectedMultiIds([]);
+              setSelectedPathId(vp.id);
+              setSelectedNodeId(null);
+              setSelectedEdgeId(null);
+              setSelectedStrokeId(null);
+              setHistory((prev) => [...prev.slice(-24), dataRef.current]);
+              const dp = {
+                id: vp.id,
+                startX: pt.x,
+                startY: pt.y,
+                origPoints: vp.points.map((p) => ({ ...p })),
+              };
+              dragPathRef.current = dp;
+              setDragPath(dp);
+            };
+            return (
+              <g key={vp.id}>
+                {active ? (
+                  <path
+                    d={d}
+                    fill={vp.fill || vp.closed ? 'rgba(0,0,0,0.001)' : 'none'}
+                    stroke="rgba(0,0,0,0.001)"
+                    strokeWidth={Math.max(28, (vp.strokeWidth || 2) + 22)}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    pointerEvents="all"
+                    className="pointer-events-auto cursor-move"
+                    onPointerDown={startMovePath}
+                  />
+                ) : null}
+                <path
+                  d={d}
+                  fill={vp.fill ? cs.fillBg : 'none'}
+                  stroke={cs.stroke}
+                  strokeWidth={(vp.strokeWidth || 2) + (isSel ? 0.6 : 0)}
+                  strokeDasharray={vp.dashed ? '6 5' : undefined}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  pointerEvents="none"
+                />
+                {isSel && Number.isFinite(pMinX) ? (
+                  <rect
+                    x={pMinX - 10}
+                    y={pMinY - 10}
+                    width={Math.max(24, pMaxX - pMinX + 20)}
+                    height={Math.max(24, pMaxY - pMinY + 20)}
+                    rx={8}
+                    fill="rgba(232,168,75,0.045)"
+                    stroke="var(--accent)"
+                    strokeWidth={1.3}
+                    strokeDasharray="5 4"
+                    pointerEvents="all"
+                    className="print-hide pointer-events-auto cursor-move"
+                    onPointerDown={startMovePath}
+                  />
+                ) : null}
+                {isSel
+                  ? shiftedVp.points.map((pt, i) => (
+                      <g key={i} className="print-hide">
+                        {pt.inX !== undefined && pt.inY !== undefined ? (
+                          <>
+                            <line x1={pt.x} y1={pt.y} x2={pt.inX} y2={pt.inY} stroke="var(--accent)" strokeWidth={1.25} opacity={0.85} />
+                            <circle
+                              cx={pt.inX}
+                              cy={pt.inY}
+                              r={6}
+                              fill="var(--bg-canvas)"
+                              stroke="var(--accent)"
+                              strokeWidth={2}
+                              className="pointer-events-auto cursor-grab active:cursor-grabbing"
+                              onPointerDown={(e) => {
+                                e.stopPropagation();
+                                setHistory((prev) => [...prev.slice(-24), dataRef.current]);
+                                const h = { mode: 'in' as const, pathId: vp.id, idx: i };
+                                draggingPenHandleRef.current = h;
+                                setDraggingPenHandle(h);
+                              }}
+                            />
+                          </>
+                        ) : null}
+                        {pt.outX !== undefined && pt.outY !== undefined ? (
+                          <>
+                            <line x1={pt.x} y1={pt.y} x2={pt.outX} y2={pt.outY} stroke="var(--accent)" strokeWidth={1.25} opacity={0.85} />
+                            <circle
+                              cx={pt.outX}
+                              cy={pt.outY}
+                              r={6}
+                              fill="var(--bg-canvas)"
+                              stroke="var(--accent)"
+                              strokeWidth={2}
+                              className="pointer-events-auto cursor-grab active:cursor-grabbing"
+                              onPointerDown={(e) => {
+                                e.stopPropagation();
+                                setHistory((prev) => [...prev.slice(-24), dataRef.current]);
+                                const h = { mode: 'out' as const, pathId: vp.id, idx: i };
+                                draggingPenHandleRef.current = h;
+                                setDraggingPenHandle(h);
+                              }}
+                            />
+                          </>
+                        ) : null}
+                        <rect
+                          x={pt.x - 6}
+                          y={pt.y - 6}
+                          width={12}
+                          height={12}
+                          rx={2}
+                          fill="var(--bg-canvas)"
+                          stroke="var(--accent)"
+                          strokeWidth={2}
+                          className="pointer-events-auto cursor-move"
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            setHistory((prev) => [...prev.slice(-24), dataRef.current]);
+                            const h = { mode: 'anchor' as const, pathId: vp.id, idx: i };
+                            draggingPenHandleRef.current = h;
+                            setDraggingPenHandle(h);
+                          }}
+                        />
+                      </g>
+                    ))
+                  : null}
+              </g>
+            );
+          })}
+
+          {active && tool === 'pen' && penCursorPt && !activePenPath ? (
+            <g className="print-hide pointer-events-none">
+              <circle cx={penCursorPt.x} cy={penCursorPt.y} r={5} fill="var(--accent)" opacity={0.8} />
+              <circle cx={penCursorPt.x} cy={penCursorPt.y} r={10} fill="none" stroke="var(--accent)" strokeWidth={1.2} opacity={0.5} />
+            </g>
+          ) : null}
+
+          {activePenPath ? (
+            <g className="print-hide">
+              <path
+                d={vectorPathToD(activePenPath)}
+                fill="none"
+                stroke={COLOR_STYLES[activePenPath.color]?.stroke || '#E8A84B'}
+                strokeWidth={Math.max(2, activePenPath.strokeWidth)}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+              {/* Live rubber-band cubic Bezier preview from last anchor to cursor */}
+              {penCursorPt && activePenPath.points.length > 0 && !draggingPenHandle ? (() => {
+                const last = activePenPath.points[activePenPath.points.length - 1];
+                const c1x = last.outX ?? last.x;
+                const c1y = last.outY ?? last.y;
+                const first = activePenPath.points[0];
+                const snapClose = activePenPath.points.length >= 2 && Math.hypot(penCursorPt.x - first.x, penCursorPt.y - first.y) <= 18;
+                const tx = snapClose ? first.x : penCursorPt.x;
+                const ty = snapClose ? first.y : penCursorPt.y;
+                const c2x = snapClose ? (first.inX ?? first.x) : tx;
+                const c2y = snapClose ? (first.inY ?? first.y) : ty;
+                return (
+                  <path
+                    d={`M ${last.x} ${last.y} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${tx} ${ty}`}
+                    fill="none"
+                    stroke={COLOR_STYLES[activePenPath.color]?.stroke || '#E8A84B'}
+                    strokeWidth={Math.max(1.8, activePenPath.strokeWidth - 0.3)}
+                    strokeDasharray="6 4"
+                    opacity={0.85}
+                  />
+                );
+              })() : null}
+              {activePenPath.points.map((pt, i) => (
+                <g key={i}>
+                  {pt.inX !== undefined && pt.inY !== undefined ? (
+                    <>
+                      <line x1={pt.x} y1={pt.y} x2={pt.inX} y2={pt.inY} stroke="var(--accent)" strokeWidth={1.3} opacity={0.85} />
+                      <circle cx={pt.inX} cy={pt.inY} r={5.5} fill="var(--bg-canvas)" stroke="var(--accent)" strokeWidth={2} />
+                    </>
+                  ) : null}
+                  {pt.outX !== undefined && pt.outY !== undefined ? (
+                    <>
+                      <line x1={pt.x} y1={pt.y} x2={pt.outX} y2={pt.outY} stroke="var(--accent)" strokeWidth={1.3} opacity={0.85} />
+                      <circle cx={pt.outX} cy={pt.outY} r={5.5} fill="var(--bg-canvas)" stroke="var(--accent)" strokeWidth={2} />
+                    </>
+                  ) : null}
+                  {i === 0 ? (
+                    <circle
+                      cx={pt.x}
+                      cy={pt.y}
+                      r={13}
+                      fill="var(--accent)"
+                      fillOpacity={0.14}
+                      stroke="var(--accent)"
+                      strokeWidth={1.2}
+                      strokeDasharray="3 2"
+                    />
+                  ) : null}
+                  <rect
+                    x={pt.x - 6}
+                    y={pt.y - 6}
+                    width={12}
+                    height={12}
+                    rx={2}
+                    fill={i === 0 ? 'var(--accent)' : 'var(--bg-canvas)'}
+                    stroke="var(--accent)"
+                    strokeWidth={2}
+                    className={i === 0 && activePenPath.points.length >= 2 ? 'pointer-events-auto cursor-pointer' : ''}
+                    onPointerDown={(e) => {
+                      if (i === 0 && activePenPath.points.length >= 2) {
+                        e.stopPropagation();
+                        finishPenPath(true);
+                      }
+                    }}
+                  />
+                  {i === 0 && activePenPath.points.length === 1 ? (
+                    <text x={pt.x + 14} y={pt.y + 4} fontSize="11" fill="var(--accent)" fontWeight={600}>
+                      Anchor 1 — click next or drag curve
+                    </text>
+                  ) : null}
+                </g>
+              ))}
+            </g>
+          ) : null}
+
           {visibleEdges.map((edge) => {
-            let p1 = { x: edge.x1 || 0, y: edge.y1 || 0, nx: 1, ny: 0 };
-            let p2 = { x: edge.x2 || 0, y: edge.y2 || 0, nx: -1, ny: 0 };
+            const edy = getEdgeDeltaY(edge);
+            let p1 = { x: edge.x1 || 0, y: (edge.y1 || 0) + edy, nx: 1, ny: 0 };
+            let p2 = { x: edge.x2 || 0, y: (edge.y2 || 0) + edy, nx: -1, ny: 0 };
             if (edge.fromId && edge.toId) {
               const a = nodeMap.get(edge.fromId);
               const b = nodeMap.get(edge.toId);
@@ -967,11 +2005,11 @@ export function FreeWriteCanvas({
               p2,
               edge.style || 'curved',
               edge.bendX,
-              edge.bendY
+              edge.bendY !== undefined ? edge.bendY + edy : undefined
             );
-            const cKey = edge.color === 'none' ? 'ink' : edge.color || 'amber';
-            const strokeColor = COLOR_STYLES[cKey]?.stroke || '#E8A84B';
-            const isSel = active && selectedEdgeId === edge.id;
+            const strokeColor = resolveCanvasColor(edge.color === 'none' ? 'ink' : edge.color || 'amber').stroke;
+            const isSel = active && (selectedEdgeId === edge.id || selectedMultiIds.includes(edge.id));
+            const mkId = markerIdForColor(edge.color);
 
             return (
               <g key={edge.id}>
@@ -979,11 +2017,14 @@ export function FreeWriteCanvas({
                   <path
                     d={d}
                     fill="none"
-                    stroke="transparent"
-                    strokeWidth={14}
-                    className="pointer-events-auto cursor-pointer"
+                    stroke="rgba(0,0,0,0.001)"
+                    strokeWidth={18}
+                    pointerEvents="stroke"
+                    className="pointer-events-auto cursor-pointer touch-none"
                     onPointerDown={(e) => {
+                      e.preventDefault();
                       e.stopPropagation();
+                      setSelectedMultiIds([]);
                       setSelectedEdgeId(edge.id);
                       setSelectedNodeId(null);
                       setEditingNodeId(null);
@@ -997,8 +2038,9 @@ export function FreeWriteCanvas({
                   strokeWidth={(edge.strokeWidth || 2) + (isSel ? 1 : 0)}
                   strokeDasharray={edge.dashed ? '6 5' : undefined}
                   strokeLinecap="round"
-                  markerEnd={edge.arrowEnd !== false ? `url(#arrow-end-${cKey})` : undefined}
-                  markerStart={edge.arrowStart ? `url(#arrow-end-${cKey})` : undefined}
+                  pointerEvents="none"
+                  markerEnd={edge.arrowEnd !== false ? `url(#${mkId})` : undefined}
+                  markerStart={edge.arrowStart ? `url(#${mkId})` : undefined}
                 />
                 {edge.label ? (
                   <g transform={`translate(${midX}, ${midY})`}>
@@ -1041,9 +2083,12 @@ export function FreeWriteCanvas({
                       strokeWidth={2}
                       className="pointer-events-auto cursor-grab active:cursor-grabbing"
                       onPointerDown={(e) => {
+                        e.preventDefault();
                         e.stopPropagation();
                         setHistory((prev) => [...prev.slice(-24), dataRef.current]);
-                        setDragBend({ edgeId: edge.id });
+                        const bd = { edgeId: edge.id };
+                        dragBendRef.current = bd;
+                        setDragBend(bd);
                       }}
                     >
                       <title>Drag to bend arrow in any direction</title>
@@ -1062,20 +2107,35 @@ export function FreeWriteCanvas({
                   : `M ${connecting.x1} ${connecting.y1} L ${connecting.x2} ${connecting.y2}`
               }
               fill="none"
-              stroke={COLOR_STYLES[defaultColor].stroke}
+              stroke={resolveCanvasColor(defaultColor).stroke}
               strokeWidth={2}
               strokeDasharray="5 4"
-              markerEnd={`url(#arrow-end-${defaultColor === 'none' ? 'ink' : defaultColor})`}
+              markerEnd={`url(#${markerIdForColor(defaultColor)})`}
+            />
+          ) : null}
+          {marquee ? (
+            <rect
+              x={Math.min(marquee.x1, marquee.x2)}
+              y={Math.min(marquee.y1, marquee.y2)}
+              width={Math.abs(marquee.x2 - marquee.x1)}
+              height={Math.abs(marquee.y2 - marquee.y1)}
+              rx={6}
+              fill="rgba(232,168,75,0.10)"
+              stroke="var(--accent)"
+              strokeWidth={1.5}
+              strokeDasharray="5 4"
+              pointerEvents="none"
             />
           ) : null}
         </svg>
 
         {/* Nodes */}
-        {visibleNodes.map((node) => {
-          const isSel = active && selectedNodeId === node.id;
+        {visibleNodes.map((rawNode) => {
+          const node = effectiveNode(rawNode);
+          const isSel = active && (selectedNodeId === node.id || selectedMultiIds.includes(node.id));
           const isEditing = active && editingNodeId === node.id;
           const isHoverTarget = connecting?.hoverNodeId === node.id;
-          const cs = COLOR_STYLES[node.color] || COLOR_STYLES.amber;
+          const cs = resolveCanvasColor(node.color);
           const IconComp =
             node.type === 'icon'
               ? VECTOR_ICONS.find((i) => i.name === node.iconName)?.Icon || Star
@@ -1084,25 +2144,49 @@ export function FreeWriteCanvas({
           return (
             <div
               key={node.id}
+              data-node-card="true"
               onPointerDown={(e) => {
                 if (!active || isEditing) return;
+                e.preventDefault();
                 e.stopPropagation();
                 if (isArrowTool) {
                   const pt = getLocalCoords(e.clientX, e.clientY);
                   startPortConnect(e, node, nearestPort(node, pt.x, pt.y));
                   return;
                 }
+                const pt = getLocalCoords(e.clientX, e.clientY);
+                if (selectedMultiRef.current.includes(rawNode.id) && selectedMultiRef.current.length > 1) {
+                  const cur = dataRef.current;
+                  const nodesMap: Record<string, { x: number; y: number }> = {};
+                  const strokesMap: Record<string, Array<[number, number]>> = {};
+                  const pathsMap: Record<string, CanvasPathPoint[]> = {};
+                  for (const id of selectedMultiRef.current) {
+                    const n = cur.nodes.find((x) => x.id === id);
+                    if (n) nodesMap[id] = { x: n.x, y: n.y };
+                    const s = cur.strokes.find((x) => x.id === id);
+                    if (s) strokesMap[id] = s.points.map(([px, py]) => [px, py] as [number, number]);
+                    const p = (cur.paths || []).find((x) => x.id === id);
+                    if (p) pathsMap[id] = p.points.map((pp) => ({ ...pp }));
+                  }
+                  multiDragSnapshotRef.current = { startX: pt.x, startY: pt.y, nodes: nodesMap, strokes: strokesMap, paths: pathsMap };
+                  setHistory((prev) => [...prev.slice(-24), cur]);
+                  return;
+                }
+                setSelectedMultiIds([]);
                 setSelectedNodeId(node.id);
                 setSelectedEdgeId(null);
-                const pt = getLocalCoords(e.clientX, e.clientY);
+                setSelectedPathId(null);
+                setSelectedStrokeId(null);
                 setHistory((prev) => [...prev.slice(-24), dataRef.current]);
-                setDragNode({
-                  id: node.id,
+                const dn = {
+                  id: rawNode.id,
                   startX: pt.x,
                   startY: pt.y,
-                  origX: node.x,
-                  origY: node.y,
-                });
+                  origX: rawNode.x,
+                  origY: rawNode.y,
+                };
+                dragNodeRef.current = dn;
+                setDragNode(dn);
               }}
               onDoubleClick={(e) => {
                 if (!active) return;
@@ -1116,8 +2200,10 @@ export function FreeWriteCanvas({
                 height: `${node.h}px`,
                 zIndex: isSel ? 30 : node.zIndex || 12,
               }}
-              className={`absolute group/node select-none ${
-                active ? 'pointer-events-auto' : 'pointer-events-none'
+              className={`absolute group/node select-none touch-none ${
+                active && node.type !== 'frame'
+                  ? 'pointer-events-auto'
+                  : 'pointer-events-none'
               } ${active && !isEditing ? 'cursor-move' : ''}`}
             >
               {renderNodeVisual(node, cs, isSel, isEditing, IconComp, (t) => updateNode(node.id, { text: t }), () => setEditingNodeId(null))}
@@ -1154,18 +2240,21 @@ export function FreeWriteCanvas({
                   {isSel ? (
                     <div
                       onPointerDown={(e) => {
+                        e.preventDefault();
                         e.stopPropagation();
                         const pt = getLocalCoords(e.clientX, e.clientY);
                         setHistory((prev) => [...prev.slice(-24), dataRef.current]);
-                        setResizeNode({
-                          id: node.id,
+                        const rn = {
+                          id: rawNode.id,
                           startX: pt.x,
                           startY: pt.y,
-                          origW: node.w,
-                          origH: node.h,
-                        });
+                          origW: rawNode.w,
+                          origH: rawNode.h,
+                        };
+                        resizeNodeRef.current = rn;
+                        setResizeNode(rn);
                       }}
-                      title="Drag to resize"
+                      title={node.type === 'ellipse' ? 'Drag to resize circle (hold Shift for oval)' : 'Drag to resize'}
                       className="print-hide absolute -right-1.5 -bottom-1.5 w-3.5 h-3.5 rounded-sm bg-[var(--ink)] border-2 border-[var(--accent)] cursor-nwse-resize z-30"
                     />
                   ) : null}
@@ -1179,8 +2268,71 @@ export function FreeWriteCanvas({
       {/* Floating Tool Dock */}
       {active ? (
         <div className="print-hide fixed bottom-5 left-1/2 -translate-x-1/2 z-40 flex flex-col items-center gap-2 max-w-[96vw]">
+          {selectedMultiIds.length > 1 ? (
+            <div className="px-3 py-1.5 rounded-xl ont-dropdown flex flex-wrap items-center gap-2 text-[12px]">
+              <span className="text-[11px] font-mono-ui text-[var(--accent)]">
+                {selectedMultiIds.length} selected
+              </span>
+              <div className="flex items-center gap-1">
+                {COLOR_KEYS.map((ck) => (
+                  <button
+                    key={ck}
+                    type="button"
+                    onClick={() => {
+                      const set = new Set(selectedMultiIds);
+                      const cur = dataRef.current;
+                      commit({
+                        ...cur,
+                        nodes: cur.nodes.map((n) => (set.has(n.id) ? { ...n, color: ck } : n)),
+                        edges: cur.edges.map((ed) => (set.has(ed.id) ? { ...ed, color: ck } : ed)),
+                        strokes: cur.strokes.map((st) => (set.has(st.id) ? { ...st, color: ck } : st)),
+                        paths: (cur.paths || []).map((vp) => (set.has(vp.id) ? { ...vp, color: ck } : vp)),
+                      });
+                    }}
+                    className="w-4 h-4 rounded-full cursor-pointer border border-white/25"
+                    style={{ backgroundColor: ck === 'ink' ? 'var(--ink)' : COLOR_STYLES[ck].stroke }}
+                  />
+                ))}
+                <ColorSpectrumPicker
+                  value="#e8a84b"
+                  title="Custom spectrum color for all selected items"
+                  onChange={(hex) => {
+                    const set = new Set(selectedMultiIds);
+                    const cur = dataRef.current;
+                    commit({
+                      ...cur,
+                      nodes: cur.nodes.map((n) => (set.has(n.id) ? { ...n, color: hex } : n)),
+                      edges: cur.edges.map((ed) => (set.has(ed.id) ? { ...ed, color: hex } : ed)),
+                      strokes: cur.strokes.map((st) => (set.has(st.id) ? { ...st, color: hex } : st)),
+                      paths: (cur.paths || []).map((vp) => (set.has(vp.id) ? { ...vp, color: hex } : vp)),
+                    }, false);
+                  }}
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const delSet = new Set(selectedMultiIds);
+                  const cur = dataRef.current;
+                  commit({
+                    ...cur,
+                    nodes: cur.nodes.filter((n) => !delSet.has(n.id)),
+                    edges: cur.edges.filter((ed) => !delSet.has(ed.id)),
+                    strokes: cur.strokes.filter((st) => !delSet.has(st.id)),
+                    paths: (cur.paths || []).filter((vp) => !delSet.has(vp.id)),
+                  });
+                  setSelectedMultiIds([]);
+                }}
+                className="p-1 rounded hover:bg-red-500/10 text-[var(--danger)] cursor-pointer"
+                title="Delete all selected"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ) : null}
+
           {selectedNode ? (
-            <div className="px-3 py-1.5 rounded-xl surface-elevated flex flex-wrap items-center gap-2 text-[12px]">
+            <div className="px-3 py-1.5 rounded-xl ont-dropdown flex flex-wrap items-center gap-2 text-[12px]">
               <div className="flex items-center gap-1">
                 {COLOR_KEYS.map((ck) => (
                   <button
@@ -1194,6 +2346,11 @@ export function FreeWriteCanvas({
                     style={{ backgroundColor: ck === 'ink' ? 'var(--ink)' : COLOR_STYLES[ck].stroke }}
                   />
                 ))}
+                <ColorSpectrumPicker
+                  value={resolveCanvasColor(selectedNode.color).stroke}
+                  title="Pick any color from spectrum"
+                  onChange={(hex) => updateNode(selectedNode.id, { color: hex }, false)}
+                />
               </div>
               {selectedNode.type !== 'text' && selectedNode.type !== 'icon' && selectedNode.type !== 'image' ? (
                 <button
@@ -1253,7 +2410,7 @@ export function FreeWriteCanvas({
           ) : null}
 
           {selectedEdge ? (
-            <div className="px-3 py-1.5 rounded-xl surface-elevated flex flex-wrap items-center gap-2 text-[12px]">
+            <div className="px-3 py-1.5 rounded-xl ont-dropdown flex flex-wrap items-center gap-2 text-[12px]">
               <div className="flex items-center gap-1">
                 {COLOR_KEYS.map((ck) => (
                   <button
@@ -1266,6 +2423,11 @@ export function FreeWriteCanvas({
                     style={{ backgroundColor: ck === 'ink' ? 'var(--ink)' : COLOR_STYLES[ck].stroke }}
                   />
                 ))}
+                <ColorSpectrumPicker
+                  value={resolveCanvasColor(selectedEdge.color).stroke}
+                  title="Pick arrow color from spectrum"
+                  onChange={(hex) => updateEdge(selectedEdge.id, { color: hex }, false)}
+                />
               </div>
               {(['bendable', 'curved', 'elbow', 'straight'] as const).map((st) => (
                 <button
@@ -1381,23 +2543,223 @@ export function FreeWriteCanvas({
           ) : null}
 
           {/* Main Dock */}
+          {selectedStroke ? (
+            <div className="px-3 py-1.5 rounded-xl ont-dropdown flex flex-wrap items-center gap-2 text-[12px]">
+              <span className="text-[10.5px] font-mono-ui uppercase text-[var(--accent)]">Drawing</span>
+              <div className="flex items-center gap-1">
+                {COLOR_KEYS.map((ck) => (
+                  <button
+                    key={ck}
+                    type="button"
+                    onClick={() => updateStroke(selectedStroke.id, { color: ck })}
+                    className={`w-4 h-4 rounded-full cursor-pointer border ${
+                      selectedStroke.color === ck ? 'ring-2 ring-[var(--accent)]' : 'border-white/25'
+                    }`}
+                    style={{ backgroundColor: ck === 'ink' ? 'var(--ink)' : COLOR_STYLES[ck].stroke }}
+                  />
+                ))}
+                <ColorSpectrumPicker
+                  value={resolveCanvasColor(selectedStroke.color).stroke}
+                  title="Pick drawing color from spectrum"
+                  onChange={(hex) => updateStroke(selectedStroke.id, { color: hex }, false)}
+                />
+              </div>
+              {[1.5, 2.5, 4, 7, 12].map((w) => (
+                <button
+                  key={w}
+                  type="button"
+                  onClick={() => updateStroke(selectedStroke.id, { width: w })}
+                  className={`px-1.5 py-0.5 rounded text-[10.5px] font-mono-ui border cursor-pointer ${
+                    selectedStroke.width === w
+                      ? 'border-[var(--accent)] text-[var(--accent)]'
+                      : 'border-[var(--border-subtle)] text-[var(--ink-secondary)]'
+                  }`}
+                >
+                  {w}px
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => duplicateStroke(selectedStroke.id)}
+                className="p-1 rounded hover:bg-[var(--bg-hover)] text-[var(--ink-secondary)] cursor-pointer"
+                title="Duplicate drawing"
+              >
+                <Copy className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => deleteStroke(selectedStroke.id)}
+                className="p-1 rounded hover:bg-red-500/10 text-[var(--danger)] cursor-pointer"
+                title="Delete drawing (Del)"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ) : null}
+
+          {selectedPath ? (
+            <div className="px-3 py-1.5 rounded-xl ont-dropdown flex flex-wrap items-center gap-2 text-[12px]">
+              <div className="flex items-center gap-1">
+                {COLOR_KEYS.map((ck) => (
+                  <button
+                    key={ck}
+                    type="button"
+                    onClick={() => updateVectorPath(selectedPath.id, { color: ck })}
+                    className={`w-4 h-4 rounded-full cursor-pointer border ${
+                      selectedPath.color === ck ? 'ring-2 ring-[var(--accent)]' : 'border-white/25'
+                    }`}
+                    style={{ backgroundColor: ck === 'ink' ? 'var(--ink)' : COLOR_STYLES[ck].stroke }}
+                  />
+                ))}
+                <ColorSpectrumPicker
+                  value={resolveCanvasColor(selectedPath.color).stroke}
+                  title="Pick vector path color from spectrum"
+                  onChange={(hex) => updateVectorPath(selectedPath.id, { color: hex }, false)}
+                />
+              </div>
+              {[1.5, 2.5, 4, 7].map((w) => (
+                <button
+                  key={w}
+                  type="button"
+                  onClick={() => updateVectorPath(selectedPath.id, { strokeWidth: w })}
+                  className={`px-1.5 py-0.5 rounded text-[10.5px] font-mono-ui border cursor-pointer ${
+                    selectedPath.strokeWidth === w
+                      ? 'border-[var(--accent)] text-[var(--accent)]'
+                      : 'border-[var(--border-subtle)] text-[var(--ink-secondary)]'
+                  }`}
+                >
+                  {w}px
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => updateVectorPath(selectedPath.id, { fill: !selectedPath.fill })}
+                className={`px-2 py-0.5 rounded border text-[11px] cursor-pointer ${
+                  selectedPath.fill ? 'border-[var(--accent)] text-[var(--accent)]' : 'border-[var(--border-subtle)] text-[var(--ink-secondary)]'
+                }`}
+              >
+                Fill
+              </button>
+              <button
+                type="button"
+                onClick={() => updateVectorPath(selectedPath.id, { closed: !selectedPath.closed })}
+                className={`px-2 py-0.5 rounded border text-[11px] cursor-pointer ${
+                  selectedPath.closed ? 'border-[var(--accent)] text-[var(--accent)]' : 'border-[var(--border-subtle)] text-[var(--ink-secondary)]'
+                }`}
+              >
+                Closed
+              </button>
+              <button
+                type="button"
+                onClick={() => duplicateVectorPath(selectedPath.id)}
+                className="p-1 rounded hover:bg-[var(--bg-hover)] text-[var(--ink-secondary)] cursor-pointer"
+                title="Duplicate vector"
+              >
+                <Copy className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => deleteVectorPath(selectedPath.id)}
+                className="p-1 rounded hover:bg-red-500/10 text-[var(--danger)] cursor-pointer"
+                title="Delete vector path"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ) : null}
+
+          {tool === 'pencil' || tool === 'pen' ? (
+            <div className="px-3 py-1 rounded-xl surface-elevated flex items-center gap-2 text-[11.5px]">
+              <span className="text-[var(--ink-muted)] font-mono-ui text-[10.5px] uppercase">
+                {tool === 'pencil' ? 'Pencil Width:' : 'Pen Stroke:'}
+              </span>
+              {[1.5, 2.5, 4, 7, 12].map((w) => (
+                <button
+                  key={w}
+                  type="button"
+                  onClick={() => setPencilWidth(w)}
+                  className={`px-2 py-0.5 rounded border font-mono-ui text-[10.5px] cursor-pointer flex items-center gap-1 ${
+                    pencilWidth === w
+                      ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                      : 'border-[var(--border-subtle)] text-[var(--ink-secondary)]'
+                  }`}
+                >
+                  <span className="rounded-full bg-current" style={{ width: `${Math.min(10, w + 2)}px`, height: `${Math.min(10, w + 2)}px` }} />
+                  {w}px
+                </button>
+              ))}
+              {tool === 'pen' && activePenPath ? (
+                <div className="ml-1 flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={undoPenPoint}
+                    className="px-2 py-0.5 rounded-lg border border-[var(--border-subtle)] text-[var(--ink-secondary)] hover:text-[var(--ink)] text-[11px] cursor-pointer"
+                  >
+                    Undo Point
+                  </button>
+                  {activePenPath.points.length >= 2 ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => finishPenPath(true)}
+                        className="px-2 py-0.5 rounded-lg border border-[var(--accent)]/50 bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] cursor-pointer"
+                      >
+                        Close Shape
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => finishPenPath(false)}
+                        className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg btn-primary text-[11px] cursor-pointer"
+                      >
+                        <Check className="w-3 h-3" /> Finish Open (Enter)
+                      </button>
+                    </>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      activePenPathRef.current = null;
+                      draggingPenHandleRef.current = null;
+                      setActivePenPath(null);
+                      setDraggingPenHandle(null);
+                    }}
+                    className="px-2 py-0.5 rounded-lg border border-[var(--border-subtle)] text-[var(--danger)] text-[11px] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
           <div className="px-2 py-1.5 rounded-2xl surface-elevated flex items-center gap-0.5 overflow-x-auto max-w-[96vw]">
-            <ToolBtn active={tool === 'select' && !pendingIcon && !pendingShape} onClick={() => { setTool('select'); setPendingIcon(null); setPendingShape(null); }} title="Select / Move (V)" icon={<MousePointer2 className="w-4 h-4" />} />
-            <ToolBtn active={tool === 'text'} onClick={() => { setTool('text'); setPendingIcon(null); setPendingShape(null); }} title="Free Text (T)" icon={<Type className="w-4 h-4" />} />
-            <ToolBtn active={tool === 'sticky'} onClick={() => { setTool('sticky'); setPendingIcon(null); setPendingShape(null); }} title="Sticky Note (N)" icon={<StickyNote className="w-4 h-4" />} />
+            <HoverHint title="Select / Edit Blocks" desc="Move shapes, edit Bezier handles, or click directly through to edit Notion text blocks" shortcut="V" side="top">
+              <ToolBtn active={tool === 'select' && !pendingIcon && !pendingShape} onClick={() => { setTool('select'); setPendingIcon(null); setPendingShape(null); }} title="Select / Move (V)" icon={<MousePointer2 className="w-4 h-4" />} />
+            </HoverHint>
+            <HoverHint title="Free Text" desc="Click anywhere on canvas to place floating text" shortcut="T" side="top">
+              <ToolBtn active={tool === 'text'} onClick={() => { setTool('text'); setPendingIcon(null); setPendingShape(null); }} title="Free Text (T)" icon={<Type className="w-4 h-4" />} />
+            </HoverHint>
+            <HoverHint title="Sticky Note" desc="Place a colored sticky note card" shortcut="N" side="top">
+              <ToolBtn active={tool === 'sticky'} onClick={() => { setTool('sticky'); setPendingIcon(null); setPendingShape(null); }} title="Sticky Note (N)" icon={<StickyNote className="w-4 h-4" />} />
+            </HoverHint>
 
             <div className="w-px h-5 bg-[var(--border-strong)] mx-1" />
 
             <ToolBtn active={tool === 'rect'} onClick={() => { setTool('rect'); setPendingIcon(null); setPendingShape(null); }} title="Rectangle (R)" icon={<Square className="w-4 h-4" />} />
-            <ToolBtn active={tool === 'ellipse'} onClick={() => { setTool('ellipse'); setPendingIcon(null); setPendingShape(null); }} title="Circle (O)" icon={<Circle className="w-4 h-4" />} />
-            <ToolBtn active={tool === 'diamond'} onClick={() => { setTool('diamond'); setPendingIcon(null); setPendingShape(null); }} title="Diamond (D)" icon={<Diamond className="w-4 h-4" />} />
-            <ToolBtn active={shapePickerOpen || Boolean(pendingShape)} onClick={() => { setShapePickerOpen((v) => !v); setIconPickerOpen(false); }} title="More Vector Shapes (Database, Cloud, Hexagon, Parallelogram, Star, Bubble, Frame…)" icon={<Shapes className="w-4 h-4" />} />
+            <ToolBtn active={tool === 'ellipse'} onClick={() => { setTool('ellipse'); setPendingIcon(null); setPendingShape(null); }} title="Circle (O) — hold Shift while resizing for oval" icon={<Circle className="w-4 h-4" />} />
+            <ToolBtn active={tool === 'diamond'} onClick={() => { setTool('diamond'); setPendingIcon(null); setPendingShape(null); }} title="Diamond / Decision (D)" icon={<Diamond className="w-4 h-4" />} />
+            <ToolBtn active={shapePickerOpen || Boolean(pendingShape)} onClick={() => { setShapePickerOpen((v) => !v); setIconPickerOpen(false); }} title="More Vector Shapes (Database, Cloud, Hexagon, Star, Bubble, Frame…)" icon={<Shapes className="w-4 h-4" />} />
 
             <div className="w-px h-5 bg-[var(--border-strong)] mx-1" />
 
-            <ToolBtn active={tool === 'arrow'} onClick={() => { setTool('arrow'); setPendingIcon(null); setPendingShape(null); }} title="Arrow / Connect (A)" icon={<ArrowUpRight className="w-4 h-4" />} />
-            <ToolBtn active={tool === 'bend_arrow'} onClick={() => { setTool('bend_arrow'); setPendingIcon(null); setPendingShape(null); }} title="Bendable Curved Arrow (B) — drag midpoint handle to bend" icon={<Spline className="w-4 h-4" />} />
-            <ToolBtn active={tool === 'pen'} onClick={() => { setTool('pen'); setPendingIcon(null); setPendingShape(null); }} title="Freehand Pen (P)" icon={<PenTool className="w-4 h-4" />} />
+            <ToolBtn active={tool === 'arrow'} onClick={() => { setTool('arrow'); setPendingIcon(null); setPendingShape(null); }} title="Connect Arrow (A)" icon={<ArrowUpRight className="w-4 h-4" />} />
+            <ToolBtn active={tool === 'bend_arrow'} onClick={() => { setTool('bend_arrow'); setPendingIcon(null); setPendingShape(null); }} title="Bendable Arrow (B) — drag midpoint handle" icon={<Spline className="w-4 h-4" />} />
+            <HoverHint title="Pencil (Freehand)" desc="Sketch freehand strokes with selectable width" shortcut="L" side="top">
+              <ToolBtn active={tool === 'pencil'} onClick={() => { setTool('pencil'); setPendingIcon(null); setPendingShape(null); }} title="Pencil Freehand (L)" icon={<Pencil className="w-4 h-4" />} />
+            </HoverHint>
+            <HoverHint title="Bezier Pen Tool" desc="Adobe Illustrator-style vector tool: click anchors, drag to pull Bezier handles, click start point to close, Enter to finish" shortcut="P" side="top">
+              <ToolBtn active={tool === 'pen'} onClick={() => { setTool('pen'); setPendingIcon(null); setPendingShape(null); }} title="Bezier Pen Tool (P)" icon={<PenTool className="w-4 h-4" />} />
+            </HoverHint>
 
             <div className="w-px h-5 bg-[var(--border-strong)] mx-1" />
 
@@ -1430,18 +2792,26 @@ export function FreeWriteCanvas({
                   style={{ backgroundColor: COLOR_STYLES[ck].stroke }}
                 />
               ))}
+              <ColorSpectrumPicker
+                value={resolveCanvasColor(defaultColor).stroke}
+                title="Pick custom drawing color from spectrum"
+                onChange={(hex) => setDefaultColor(hex)}
+              />
             </div>
 
             <div className="w-px h-5 bg-[var(--border-strong)] mx-1" />
 
-            <ToolBtn active={data.showDotGrid !== false} onClick={() => commit({ ...dataRef.current, showDotGrid: data.showDotGrid === false ? true : false }, false)} title="Show subtle dotted grid pattern when Free Write is off" icon={<Grid3X3 className="w-4 h-4" />} />
             <ToolBtn active={false} disabled={!history.length} onClick={handleUndo} title="Undo (Ctrl+Z)" icon={<Undo2 className="w-4 h-4" />} />
-            <ToolBtn active={false} disabled={!data.nodes.length && !data.edges.length && !data.strokes.length} onClick={() => { commit({ nodes: [], edges: [], strokes: [], showDotGrid: data.showDotGrid }); setSelectedNodeId(null); setSelectedEdgeId(null); }} title="Clear Free Write layer" icon={<Trash2 className="w-4 h-4 text-[var(--danger)]" />} />
+            <ToolBtn active={false} disabled={!data.nodes.length && !data.edges.length && !data.strokes.length && !(data.paths || []).length} onClick={() => { commit({ nodes: [], edges: [], strokes: [], paths: [], showDotGrid: true }); setSelectedNodeId(null); setSelectedEdgeId(null); setSelectedPathId(null); }} title="Clear Free Write layer" icon={<Trash2 className="w-4 h-4 text-[var(--danger)]" />} />
           </div>
 
           {pendingIcon || pendingShape ? (
             <div className="px-2.5 py-1 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] text-[11px] font-medium">
               Click anywhere on canvas to place {pendingShape || pendingIcon} · Esc to cancel
+            </div>
+          ) : tool === 'pen' ? (
+            <div className="px-2.5 py-1 rounded-full bg-[var(--bg-elevated)] border border-[var(--accent)]/45 text-[var(--ink)] text-[11px]">
+              Pen Tool: click points · drag for curves · click first square to close · Enter to finish · Esc to cancel
             </div>
           ) : null}
         </div>
@@ -1492,13 +2862,13 @@ function renderNodeVisual(
     case 'frame':
       return (
         <div
-          className={`w-full h-full rounded-2xl p-2.5 flex items-start ${isSel ? 'ring-2 ring-[var(--accent)]' : ''}`}
+          className={`w-full h-full rounded-2xl p-2.5 flex items-start pointer-events-none ${isSel ? 'ring-2 ring-[var(--accent)]' : ''}`}
           style={{ border: `${sw}px dashed ${cs.stroke}`, backgroundColor: node.fill ? cs.fillBg : 'rgba(255,255,255,0.015)' }}
         >
           {isEditing ? (
-            <input autoFocus type="text" value={node.text || ''} onBlur={onBlur} onChange={(e) => onChange(e.target.value)} className="bg-transparent border-0 outline-none text-[11.5px] font-semibold uppercase tracking-wider" style={{ color: cs.text }} />
+            <input autoFocus type="text" value={node.text || ''} onBlur={onBlur} onChange={(e) => onChange(e.target.value)} className="bg-transparent border-0 outline-none text-[11.5px] font-semibold uppercase tracking-wider pointer-events-auto" style={{ color: cs.text }} />
           ) : (
-            <span className="text-[11.5px] font-semibold uppercase tracking-wider px-1" style={{ color: cs.text }}>
+            <span className="text-[11.5px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded bg-[var(--bg-canvas)]/80 pointer-events-auto cursor-move" style={{ color: cs.text }}>
               {node.text || 'Frame'}
             </span>
           )}

@@ -4,7 +4,7 @@
   "description": "Local-first Notion-style planning workspace, playable X.com/social Media Vault, Free Write canvas, and Ont Ai",
   "author": "Nullscope12",
   "private": true,
-  "version": "1.1.0",
+  "version": "1.2.0",
   "type": "module",
   "main": "electron/main.cjs",
   "scripts": {
@@ -40,8 +40,18 @@
     ],
     "win": {
       "target": [
-        { "target": "nsis", "arch": ["x64"] },
-        { "target": "portable", "arch": ["x64"] }
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
       ],
       "icon": "build/icon.png"
     },
@@ -71,8 +81,10 @@
     "express": "^5.3.0",
     "lucide-react": "^1.96.0",
     "multer": "^2.5.0",
+    "pptxgenjs": "^4.0.1",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "unpdf": "^3.1.1"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",

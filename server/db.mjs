@@ -289,6 +289,8 @@ export const DEFAULT_SETTINGS = {
   aiBubbleEnabled: true,
   aiSelectedModel: 'auto',
   aiAutoFreeOnly: true,
+  aiOpenAiBaseUrl: '',
+  aiOpenAiModel: '',
   workspaceFont: 'sans',
 };
 
@@ -417,13 +419,14 @@ export function deletePage(pageId, permanent = false) {
 export function getPageCanvas(pageId) {
   const row = db.prepare('SELECT data_json, updated_at FROM page_canvas WHERE page_id = ?').get(pageId);
   if (!row) {
-    return { nodes: [], edges: [], strokes: [], showDotGrid: true, updatedAt: null };
+    return { nodes: [], edges: [], strokes: [], paths: [], showDotGrid: true, updatedAt: null };
   }
   const parsed = parseJson(row.data_json, {});
   return {
     nodes: Array.isArray(parsed.nodes) ? parsed.nodes : [],
     edges: Array.isArray(parsed.edges) ? parsed.edges : [],
     strokes: Array.isArray(parsed.strokes) ? parsed.strokes : [],
+    paths: Array.isArray(parsed.paths) ? parsed.paths : [],
     showDotGrid: parsed.showDotGrid !== undefined ? Boolean(parsed.showDotGrid) : true,
     updatedAt: row.updated_at,
   };
@@ -437,6 +440,7 @@ export function savePageCanvas(pageId, data = {}) {
     nodes: Array.isArray(data.nodes) ? data.nodes : [],
     edges: Array.isArray(data.edges) ? data.edges : [],
     strokes: Array.isArray(data.strokes) ? data.strokes : [],
+    paths: Array.isArray(data.paths) ? data.paths : [],
     showDotGrid: data.showDotGrid !== undefined ? Boolean(data.showDotGrid) : true,
   };
   db.prepare(

@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Sparkles } from 'lucide-react';
 
-const STORAGE_KEY = 'ontorage:ont-ai-bubble-pos-v2';
+const STORAGE_KEY = 'ontorage:ont-ai-bubble-pos-v3';
 const SIZE = 54;
 const MARGIN = 14;
 
@@ -29,7 +29,7 @@ export function OntAiBubble({ open, onToggle }: OntAiBubbleProps) {
     } catch {
       // ignore
     }
-    return clampPos(24, window.innerHeight - SIZE - 24);
+    return clampPos(window.innerWidth - SIZE - 26, window.innerHeight - SIZE - 28);
   });
   const [dragging, setDragging] = useState(false);
 

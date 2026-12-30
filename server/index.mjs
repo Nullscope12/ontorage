@@ -46,10 +46,13 @@ import {
   getProviderKeyStatuses,
   listAiChats,
   listCachedModels,
+  parseAttachmentBuffer,
   refreshAllModels,
   runAiChat,
+  runAiStructuredArtifact,
   setProviderKey,
 } from './aiService.mjs';
+import { getMcpHttpStatus, startMcpHttpServer } from './mcpHttp.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = process.env.ONTORAGE_DIST_DIR
@@ -61,7 +64,12 @@ const IS_PROD = process.argv.includes('--prod') || process.env.NODE_ENV === 'pro
 seedIfEmpty();
 
 const app = express();
-app.use(express.json({ limit: '15mb' }));
+app.use(express.json({ limit: '25mb' }));
+
+const memoryUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 20 * 1024 * 1024 },
+});
 
 // File upload storage (videos, audio, images)
 const ALLOWED_EXT = new Set([
@@ -328,7 +336,9 @@ app.get('/api/search', (req, res) => {
 
 app.get('/api/mcp-info', (_req, res) => {
   const mcpScript = path.resolve(__dirname, '..', 'mcp', 'ontorage-mcp.mjs');
+  const httpStatus = getMcpHttpStatus();
   res.json({
+    ...httpStatus,
     mcpScript,
     dataDir: DATA_DIR,
     nodeCommand: 'node',
@@ -462,6 +472,23 @@ app.delete('/api/ai/chats/:id', (req, res) => {
   res.json(deleteAiChat(req.params.id));
 });
 
+app.post('/api/ai/parse-attachment', memoryUpload.single('file'), async (req, res) => {
+  try {
+    if (!req.file) {
+      res.status(400).json({ error: 'No attachment uploaded' });
+      return;
+    }
+    const parsed = await parseAttachmentBuffer({
+      buffer: req.file.buffer,
+      name: req.file.originalname || 'attachment',
+      mime: req.file.mimetype || '',
+    });
+    res.json(parsed);
+  } catch (err) {
+    res.status(400).json({ error: err.message || 'Could not parse attachment' });
+  }
+});
+
 app.post('/api/ai/chat', async (req, res) => {
   try {
     const currentSettings = getSettings();
@@ -469,6 +496,7 @@ app.post('/api/ai/chat', async (req, res) => {
       chatId: req.body?.chatId || null,
       message: req.body?.message || '',
       contextText: req.body?.contextText || '',
+      attachments: Array.isArray(req.body?.attachments) ? req.body.attachments : [],
       selectedModel: req.body?.selectedModel || currentSettings.aiSelectedModel || 'auto',
       autoFreeOnly:
         req.body?.autoFreeOnly !== undefined
@@ -478,6 +506,50 @@ app.post('/api/ai/chat', async (req, res) => {
     res.json(result);
   } catch (err) {
     res.status(400).json({ error: err.message || 'Ont Ai request failed' });
+  }
+});
+
+app.post('/api/ai/generate-visual', async (req, res) => {
+  try {
+    const currentSettings = getSettings();
+    const result = await runAiStructuredArtifact({
+      chatId: req.body?.chatId || null,
+      mode: 'visual',
+      prompt: req.body?.prompt || '',
+      contextText: req.body?.contextText || '',
+      attachments: Array.isArray(req.body?.attachments) ? req.body.attachments : [],
+      options: req.body?.options || {},
+      selectedModel: req.body?.selectedModel || currentSettings.aiSelectedModel || 'auto',
+      autoFreeOnly:
+        req.body?.autoFreeOnly !== undefined
+          ? Boolean(req.body.autoFreeOnly)
+          : Boolean(currentSettings.aiAutoFreeOnly),
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message || 'Visual generation failed' });
+  }
+});
+
+app.post('/api/ai/generate-deck', async (req, res) => {
+  try {
+    const currentSettings = getSettings();
+    const result = await runAiStructuredArtifact({
+      chatId: req.body?.chatId || null,
+      mode: 'deck',
+      prompt: req.body?.prompt || '',
+      contextText: req.body?.contextText || '',
+      attachments: Array.isArray(req.body?.attachments) ? req.body.attachments : [],
+      options: req.body?.options || {},
+      selectedModel: req.body?.selectedModel || currentSettings.aiSelectedModel || 'auto',
+      autoFreeOnly:
+        req.body?.autoFreeOnly !== undefined
+          ? Boolean(req.body.autoFreeOnly)
+          : Boolean(currentSettings.aiAutoFreeOnly),
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message || 'Slide deck generation failed' });
   }
 });
 
@@ -513,4 +585,6 @@ const server = app.listen(PORT, '127.0.0.1', () => {
   const addr = server.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : PORT;
   console.log(`[ontorage-api] listening on http://127.0.0.1:${actualPort} (${IS_PROD ? 'prod' : 'dev'})`);
+  // Start dedicated MCP HTTP/SSE listener on 127.0.0.1:3046
+  startMcpHttpServer();
 });

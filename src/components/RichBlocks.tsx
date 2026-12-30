@@ -14,9 +14,11 @@ import {
   ChevronRight,
   FileCode2,
   ClipboardList,
+  BarChart3,
 } from 'lucide-react';
 import type { FormField, FormSubmission, PageBlock } from '../types';
 import { makeId } from '../lib/platforms';
+import { OntSelect } from './OntSelect';
 
 /* =========================
  * 1. SANDBOXED HTML BLOCK
@@ -25,10 +27,12 @@ export function HtmlBlockView({
   block,
   onUpdate,
   onRemove,
+  onVisualize,
 }: {
   block: PageBlock;
   onUpdate: (patch: Partial<PageBlock>) => void;
   onRemove: () => void;
+  onVisualize?: (contextText: string) => void;
 }) {
   const mode = block.props.htmlMode || 'split';
   const height = block.props.htmlHeight || 'medium';
@@ -39,7 +43,9 @@ export function HtmlBlockView({
   const srcDoc = useMemo(() => {
     const raw = block.content || '';
     if (/<!doctype|<html[\s>]/i.test(raw)) return raw;
-    return `<!doctype html><html><head><meta charset="utf-8" /><style>html,body{margin:0;padding:12px;font-family:Inter,system-ui,sans-serif;color:#ececef;background:transparent;box-sizing:border-box}*{box-sizing:border-box}</style></head><body>${raw}</body></html>`;
+    const isLight = typeof document !== 'undefined' && ['light', 'paper'].includes(document.documentElement.getAttribute('data-theme') || '');
+    const fg = isLight ? '#18181b' : '#ececef';
+    return `<!doctype html><html><head><meta charset="utf-8" /><style>html,body{margin:0;padding:8px 4px;font-family:Inter,system-ui,sans-serif;color:${fg};background:transparent;box-sizing:border-box}*{box-sizing:border-box}</style></head><body>${raw}</body></html>`;
   }, [block.content]);
 
   const handleCopy = () => {
@@ -83,22 +89,23 @@ export function HtmlBlockView({
             ))}
           </div>
 
-          <select
+          <OntSelect
             value={height}
-            onChange={(e) =>
+            menuWidth={130}
+            onChange={(h) =>
               onUpdate({
                 props: {
                   ...block.props,
-                  htmlHeight: e.target.value as 'compact' | 'medium' | 'tall',
+                  htmlHeight: h as 'compact' | 'medium' | 'tall',
                 },
               })
             }
-            className="text-[11px] bg-[var(--bg-input)] border border-[var(--border-subtle)] rounded px-1.5 py-0.5 text-[var(--ink-secondary)] outline-none cursor-pointer"
-          >
-            <option value="compact">Compact</option>
-            <option value="medium">Medium</option>
-            <option value="tall">Tall</option>
-          </select>
+            options={[
+              { value: 'compact', label: 'Compact' },
+              { value: 'medium', label: 'Medium' },
+              { value: 'tall', label: 'Tall' },
+            ]}
+          />
 
           <button
             type="button"
@@ -108,6 +115,16 @@ export function HtmlBlockView({
           >
             {copied ? <Check className="w-3.5 h-3.5 text-[var(--success)]" /> : <Copy className="w-3.5 h-3.5" />}
           </button>
+          {onVisualize ? (
+            <button
+              type="button"
+              onClick={() => onVisualize(`HTML Widget source:\n${(block.content || '').slice(0, 4000)}`)}
+              title="Visualize or explain this HTML widget with Ont Ai"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] cursor-pointer"
+            >
+              <BarChart3 className="w-3 h-3" /> Visuals
+            </button>
+          ) : null}
           <button
             type="button"
             onClick={onRemove}
@@ -154,10 +171,12 @@ export function FormBlockView({
   block,
   onUpdate,
   onRemove,
+  onVisualize,
 }: {
   block: PageBlock;
   onUpdate: (patch: Partial<PageBlock>) => void;
   onRemove: () => void;
+  onVisualize?: (contextText: string) => void;
 }) {
   const fields: FormField[] = Array.isArray(block.props.formFields) && block.props.formFields.length > 0
     ? block.props.formFields
@@ -263,6 +282,24 @@ export function FormBlockView({
           />
         </div>
         <div className="flex items-center gap-1 shrink-0">
+          {onVisualize ? (
+            <button
+              type="button"
+              onClick={() => {
+                const summary = [
+                  `Form: ${block.props.formTitle || 'Untitled Form'}`,
+                  `Fields: ${fields.map((f) => f.label).join(', ')}`,
+                  `Submissions (${submissions.length}):`,
+                  ...submissions.slice(0, 40).map((s) => JSON.stringify(s.values)),
+                ].join('\n');
+                onVisualize(summary);
+              }}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] border border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent)] cursor-pointer"
+              title="Ask Ont Ai to visualize form responses"
+            >
+              <BarChart3 className="w-3 h-3" /> Visuals
+            </button>
+          ) : null}
           <button
             type="button"
             onClick={() => setEditingSchema((v) => !v)}

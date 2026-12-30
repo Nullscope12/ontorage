@@ -16,6 +16,7 @@ import {
   Link2,
   PanelLeftClose,
   Sparkles,
+  Plug,
 } from 'lucide-react';
 import type { AppRoute, PageMeta, ThemeId } from '../types';
 import { isLightTheme } from '../lib/themes';
@@ -33,6 +34,7 @@ interface SidebarProps {
   onOpenSearch: () => void;
   onOpenPaste: () => void;
   onOpenOntAi: () => void;
+  onOpenMcp: () => void;
   onCreatePage: (parentId?: string | null) => void;
   onToggleFavorite: (page: PageMeta) => void;
   onTrashPage: (pageId: string) => void;
@@ -54,6 +56,7 @@ export function Sidebar({
   onOpenSearch,
   onOpenPaste,
   onOpenOntAi,
+  onOpenMcp,
   onCreatePage,
   onToggleFavorite,
   onTrashPage,
@@ -65,6 +68,36 @@ export function Sidebar({
 }: SidebarProps) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [trashOpen, setTrashOpen] = useState(false);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('ontorage:sidebar-width-v1'));
+      return saved >= 200 && saved <= 480 ? saved : 260;
+    } catch {
+      return 260;
+    }
+  });
+
+  const startResize = (e: React.PointerEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = sidebarWidth;
+    let latestW = startW;
+    const onMove = (ev: PointerEvent) => {
+      latestW = Math.max(200, Math.min(480, startW + (ev.clientX - startX)));
+      setSidebarWidth(latestW);
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      try {
+        localStorage.setItem('ontorage:sidebar-width-v1', String(latestW));
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
 
   const favorites = pages.filter((p) => p.isFavorite);
   const roots = pages.filter((p) => !p.parentId);
@@ -155,7 +188,18 @@ export function Sidebar({
   };
 
   return (
-    <aside className="print-hide w-[260px] shrink-0 h-full bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] flex flex-col select-none">
+    <aside
+      style={{ width: `${sidebarWidth}px` }}
+      className="print-hide shrink-0 h-full relative bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] flex flex-col select-none"
+    >
+      {/* Drag-resize handle on right edge */}
+      <div
+        onPointerDown={startResize}
+        title="Drag to resize sidebar"
+        className="absolute top-0 -right-1 bottom-0 w-2 cursor-col-resize z-30 group/res flex items-center justify-center"
+      >
+        <span className="w-[2px] h-full bg-transparent group-hover/res:bg-[var(--accent)]/70 transition-colors" />
+      </div>
       {/* Workspace Brand */}
       <div className="px-3 py-3 flex items-center justify-between gap-2">
         <button
@@ -240,6 +284,14 @@ export function Sidebar({
             icon={<Sparkles className="w-4 h-4 text-[var(--accent)]" />}
             label="Ont Ai"
             onClick={onOpenOntAi}
+          />
+        </HoverHint>
+        <HoverHint title="MCP Server (Port 3046)" desc="Connect Claude, Codex, Antigravity, Qoder, OpenCode & DeepSeek Harness" badge="http://127.0.0.1:3046/mcp" side="right">
+          <NavItem
+            active={false}
+            icon={<Plug className="w-4 h-4 text-[var(--success)]" />}
+            label="MCP Server"
+            onClick={onOpenMcp}
           />
         </HoverHint>
       </nav>

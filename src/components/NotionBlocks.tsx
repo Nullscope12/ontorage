@@ -14,9 +14,12 @@ import {
   Copy,
   Check,
   Table2,
+  BarChart3,
+  Sparkles,
 } from 'lucide-react';
 import type { PageBlock, PageMeta } from '../types';
 import { api } from '../lib/api';
+import { beautifyTableToHtml } from '../lib/beautifyTable';
 import { looksLikeUrl, normalizeUrl } from '../lib/platforms';
 import { RichPostText, hasRichSyntaxOrLink } from './RichPostText';
 import { PageIcon } from './Icons';
@@ -28,10 +31,12 @@ export function TableBlockEditor({
   block,
   onUpdate,
   onRemove,
+  onVisualize,
 }: {
   block: PageBlock;
   onUpdate: (patch: Partial<PageBlock>) => void;
   onRemove: () => void;
+  onVisualize?: (contextText: string) => void;
 }) {
   const rows: string[][] =
     Array.isArray(block.props.rows) && block.props.rows.length > 0
@@ -144,6 +149,35 @@ export function TableBlockEditor({
             className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] text-[var(--ink-secondary)] cursor-pointer"
           >
             <Columns2 className="w-3 h-3" /> + Col
+          </button>
+          {onVisualize ? (
+            <button
+              type="button"
+              onClick={() => {
+                const csv = rows.map((r) => r.join(' | ')).join('\n');
+                onVisualize(`Create a visual chart from this table:\n${csv}`);
+              }}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent)] hover:brightness-110 cursor-pointer"
+              title="Ask Ont Ai to create a chart or diagram from this table"
+            >
+              <BarChart3 className="w-3 h-3" /> Create Visuals
+            </button>
+          ) : null}
+          <button
+            type="button"
+            onClick={() => {
+              const isLight = ['light', 'paper'].includes(document.documentElement.getAttribute('data-theme') || '');
+              const html = beautifyTableToHtml(rows, hasHeader, isLight);
+              onUpdate({
+                type: 'html',
+                content: html,
+                props: { ...block.props, htmlMode: 'preview', htmlHeight: rows.length > 6 ? 'tall' : 'medium' },
+              });
+            }}
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--ink)] hover:border-[var(--accent)] hover:text-[var(--accent)] cursor-pointer"
+            title="Beautify this table with crisp headers, status pills, zebra striping & right-aligned numbers"
+          >
+            <Sparkles className="w-3 h-3 text-[var(--accent)]" /> Beautify
           </button>
         </div>
         <button

@@ -1,4 +1,5 @@
 import type { MediaItem, PageBlock, PageMeta } from '../types';
+import { stripHtml } from './richTextHtml';
 
 export function pageToMarkdown(
   page: PageMeta,
@@ -9,36 +10,37 @@ export function pageToMarkdown(
   let num = 0;
 
   for (const b of blocks) {
+    const plain = stripHtml(b.content || '');
     if (b.type === 'numbered') num += 1;
     else num = 0;
 
     switch (b.type) {
       case 'h1':
-        lines.push(`# ${b.content}`, '');
+        lines.push(`# ${plain}`, '');
         break;
       case 'h2':
-        lines.push(`## ${b.content}`, '');
+        lines.push(`## ${plain}`, '');
         break;
       case 'h3':
-        lines.push(`### ${b.content}`, '');
+        lines.push(`### ${plain}`, '');
         break;
       case 'todo':
-        lines.push(`- [${b.props.checked ? 'x' : ' '}] ${b.content}`);
+        lines.push(`- [${b.props.checked ? 'x' : ' '}] ${plain}`);
         break;
       case 'bullet':
-        lines.push(`- ${b.content}`);
+        lines.push(`- ${plain}`);
         break;
       case 'numbered':
-        lines.push(`${num}. ${b.content}`);
+        lines.push(`${num}. ${plain}`);
         break;
       case 'quote':
-        lines.push(`> ${b.content}`, '');
+        lines.push(`> ${plain}`, '');
         break;
       case 'callout':
-        lines.push(`> **Note:** ${b.content}`, '');
+        lines.push(`> **Note:** ${plain}`, '');
         break;
       case 'toggle':
-        lines.push(`<details><summary>${b.content}</summary>`, '', b.props.body || '', '', '</details>', '');
+        lines.push(`<details><summary>${plain}</summary>`, '', stripHtml(b.props.body || ''), '', '</details>', '');
         break;
       case 'code':
         lines.push(`\`\`\`${b.props.language || ''}`, b.content, '```', '');
@@ -73,7 +75,7 @@ export function pageToMarkdown(
         break;
       case 'image':
         if (b.props.imageUrl) {
-          lines.push(`![${b.content || 'image'}](${b.props.imageUrl})`, '');
+          lines.push(`![${plain || 'image'}](${b.props.imageUrl})`, '');
         }
         break;
       case 'embed': {
@@ -89,7 +91,7 @@ export function pageToMarkdown(
         break;
       case 'paragraph':
       default:
-        lines.push(b.content, '');
+        lines.push(plain, '');
         break;
     }
   }

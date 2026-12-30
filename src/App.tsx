@@ -1,7 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { PanelLeft, Loader2, CheckCircle2, AlertCircle } from 'lucide-react';
 import type {
+  AiWorkspaceAction,
   AppRoute,
+  CanvasEdge,
+  CanvasNode,
   MediaItem,
   MediaStatus,
   PageBlock,
@@ -13,6 +16,7 @@ import type {
 } from './types';
 import type { DesktopUpdateState } from './vite-env';
 import { api } from './lib/api';
+import { getFontCssFamily } from './lib/fonts';
 import { makeId } from './lib/platforms';
 import { THEMES, applyThemeWithRipple, isLightTheme } from './lib/themes';
 import { markdownToPageBlocks } from './lib/markdownToBlocks';
@@ -24,6 +28,7 @@ import { TheatreModal } from './components/TheatreModal';
 import { SettingsModal } from './components/SettingsModal';
 import { OntAiBubble } from './components/OntAiBubble';
 import { OntAiPanel } from './components/OntAiPanel';
+import { McpModal } from './components/McpModal';
 import { OtaUpdateBanner } from './components/OtaUpdateBanner';
 import { HomeView } from './views/HomeView';
 import { PlannerView } from './views/PlannerView';
@@ -39,6 +44,8 @@ const DEFAULT_SETTINGS: WorkspaceSettings = {
   aiBubbleEnabled: true,
   aiSelectedModel: 'auto',
   aiAutoFreeOnly: true,
+  aiOpenAiBaseUrl: '',
+  aiOpenAiModel: '',
   workspaceFont: 'sans',
 };
 
@@ -54,9 +61,20 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [essentialOpen, setEssentialOpen] = useState(false);
+  const [essentialAnchor, setEssentialAnchor] = useState<{ x: number; y: number } | null>(null);
+  const cursorPosRef = useRef<{ x: number; y: number }>({ x: 400, y: 280 });
   const [pasteOpen, setPasteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [mcpOpen, setMcpOpen] = useState(false);
   const [ontAiOpen, setOntAiOpen] = useState(false);
+  const [aiStudioSeed, setAiStudioSeed] = useState<{
+    mode: 'visual' | 'deck' | 'chat';
+    prompt?: string;
+    contextText?: string;
+    nonce: number;
+  } | null>(null);
+  const [pageSyncVersion, setPageSyncVersion] = useState(0);
+  const [canvasSyncVersion, setCanvasSyncVersion] = useState(0);
   const [aiKeysRevision, setAiKeysRevision] = useState(0);
   const [theatreItem, setTheatreItem] = useState<MediaItem | null>(null);
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
@@ -95,10 +113,11 @@ export default function App() {
     });
   }, [loadWorkspace, notify]);
 
-  // Apply theme & workspace font attributes
+  // Apply theme & workspace font attributes (supports offline-bundled & custom downloaded/uploaded fonts)
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', settings.theme);
     document.documentElement.setAttribute('data-font', settings.workspaceFont || 'sans');
+    document.documentElement.style.setProperty('--font-workspace', getFontCssFamily(settings.workspaceFont || 'sans'));
   }, [settings.theme, settings.workspaceFont]);
 
   // Load page detail when switching to a page route
@@ -121,12 +140,16 @@ export default function App() {
     };
   }, [route]);
 
-  // Global keyboard shortcuts (Ctrl+Space Essential Bar, Alt+Space Ont Ai, Ctrl+K Palette, etc.)
+  // Global keyboard shortcuts (Ctrl+Space Essential Bar at mouse cursor, Alt+Space Ont Ai, Ctrl+K Palette, etc.)
   useEffect(() => {
+    const onMouseMove = (e: MouseEvent) => {
+      cursorPosRef.current = { x: e.clientX, y: e.clientY };
+    };
     const onKey = (e: KeyboardEvent) => {
       const mod = e.ctrlKey || e.metaKey;
       if (mod && !e.altKey && (e.code === 'Space' || e.key === ' ')) {
         e.preventDefault();
+        setEssentialAnchor({ ...cursorPosRef.current });
         setEssentialOpen((v) => !v);
       } else if (e.altKey && !mod && (e.code === 'Space' || e.key === ' ')) {
         e.preventDefault();
@@ -145,11 +168,13 @@ export default function App() {
         setSidebarOpen((v) => !v);
       }
     };
+    window.addEventListener('mousemove', onMouseMove, { passive: true });
     window.addEventListener('keydown', onKey);
     const unsubOntAi = window.ontorageDesktop?.onToggleOntAi?.(() => {
       setOntAiOpen((v) => !v);
     });
     return () => {
+      window.removeEventListener('mousemove', onMouseMove);
       window.removeEventListener('keydown', onKey);
       if (unsubOntAi) unsubOntAi();
     };
@@ -237,6 +262,10 @@ export default function App() {
     const updated = await api.saveBlocks(id, blocks);
     setAllPages((prev) =>
       prev.map((p) => (p.id === id ? { ...p, updatedAt: updated.updatedAt } : p))
+    );
+    // Keep activePage.blocks fresh WITHOUT triggering editor reset (editor only resets on page.id or externalSyncVersion)
+    setActivePage((prev) =>
+      prev && prev.id === id ? { ...prev, blocks: updated.blocks, updatedAt: updated.updatedAt } : prev
     );
   }, []);
 
@@ -351,6 +380,7 @@ export default function App() {
     const updated = await api.saveBlocks(pageId, nextBlocks);
     if (route.view === 'page' && route.pageId === pageId) {
       setActivePage(updated);
+      setPageSyncVersion((v) => v + 1);
     }
     notify(`Embedded in "${detail.title}"`);
   };
@@ -363,7 +393,240 @@ export default function App() {
     const nextBlocks = [...(detail.blocks || []), ...added];
     const updated = await api.saveBlocks(activePage.id, nextBlocks);
     setActivePage(updated);
+    setPageSyncVersion((v) => v + 1);
     notify('Inserted Ont Ai reply into page');
+  };
+
+  const handleOpenAiWithContext = useCallback(
+    (seed: { mode: 'visual' | 'deck' | 'chat'; prompt?: string; contextText?: string }) => {
+      setAiStudioSeed({ ...seed, nonce: Date.now() });
+      setOntAiOpen(true);
+    },
+    []
+  );
+
+  const handleExecuteAiActions = useCallback(
+    async (actions: AiWorkspaceAction[]) => {
+      if (!actions?.length) return;
+      let targetPageId = activePage?.id || null;
+      const canvasActions = actions.filter((a) => a.type === 'add_node' || a.type === 'add_edge' || a.type === 'clear_canvas');
+      const blockActions = actions.filter((a): a is Extract<AiWorkspaceAction, { type: 'add_blocks' }> => a.type === 'add_blocks');
+      const updateActions = actions.filter((a): a is Extract<AiWorkspaceAction, { type: 'update_block' }> => a.type === 'update_block');
+      const replaceActions = actions.filter((a): a is Extract<AiWorkspaceAction, { type: 'replace_blocks' }> => a.type === 'replace_blocks');
+      const taskActions = actions.filter((a): a is Extract<AiWorkspaceAction, { type: 'create_task' }> => a.type === 'create_task');
+      const cursorInfo = editorActionsRef.current?.getCursorInfo?.() || { activeBlockId: null, canvasPos: null };
+
+      if ((canvasActions.length || blockActions.length || updateActions.length || replaceActions.length) && !targetPageId) {
+        const first = pages[0];
+        if (first) {
+          targetPageId = first.id;
+          setRoute({ view: 'page', pageId: first.id });
+        } else {
+          const created = await api.createPage({
+            title: 'Untitled',
+            icon: 'file',
+            blocks: [{ id: makeId('blk'), type: 'paragraph', content: '', props: {}, sortOrder: 0 }],
+          });
+          const { blocks: _b, ...meta } = created;
+          setAllPages((prev) => [...prev, meta]);
+          setActivePage(created);
+          setRoute({ view: 'page', pageId: created.id });
+          targetPageId = created.id;
+        }
+      }
+
+      const summaryParts: string[] = [];
+
+      if (canvasActions.length && targetPageId) {
+        const existing = await api.getPageCanvas(targetPageId);
+        let nodes: CanvasNode[] = [...(existing.nodes || [])];
+        let edges: CanvasEdge[] = [...(existing.edges || [])];
+        const strokes = [...(existing.strokes || [])];
+        const paths = [...(existing.paths || [])];
+        const idMap = new Map<string, string>();
+        let addedShapes = 0;
+        let addedEdges = 0;
+        const baseX = cursorInfo.canvasPos?.x ?? 260;
+        const baseY = cursorInfo.canvasPos?.y ?? 220;
+
+        for (const act of canvasActions) {
+          if (act.type === 'clear_canvas') {
+            nodes = [];
+            edges = [];
+          } else if (act.type === 'add_node') {
+            const realId = makeId('cn');
+            if (act.id) idMap.set(act.id, realId);
+            const w = Number.isFinite(act.w)
+              ? Number(act.w)
+              : act.nodeType === 'icon'
+              ? 64
+              : act.nodeType === 'ellipse'
+              ? 112
+              : 180;
+            const h = Number.isFinite(act.h)
+              ? Number(act.h)
+              : act.nodeType === 'icon'
+              ? 64
+              : act.nodeType === 'ellipse'
+              ? 112
+              : 96;
+            const offsetIdx = addedShapes;
+            const node: CanvasNode = {
+              id: realId,
+              type: act.nodeType || 'rect',
+              x: Math.max(12, Math.round((Number.isFinite(act.x) ? Number(act.x) : baseX - w / 2) + (offsetIdx % 3) * (w + 36))),
+              y: Math.max(12, Math.round((Number.isFinite(act.y) ? Number(act.y) : baseY - h / 2) + Math.floor(offsetIdx / 3) * (h + 32))),
+              w,
+              h,
+              text: act.text ?? (act.nodeType === 'icon' ? '' : 'Shape'),
+              iconName: act.iconName,
+              color: act.color || 'amber',
+              fill: act.fill !== undefined ? act.fill : act.nodeType !== 'text' && act.nodeType !== 'frame',
+              dashed: Boolean(act.dashed),
+              strokeWidth: 2,
+              zIndex: nodes.length + 10,
+            };
+            nodes.push(node);
+            addedShapes += 1;
+          } else if (act.type === 'add_edge') {
+            edges.push({
+              id: makeId('ed'),
+              fromId: act.fromId ? idMap.get(act.fromId) || act.fromId : undefined,
+              toId: act.toId ? idMap.get(act.toId) || act.toId : undefined,
+              x1: act.x1,
+              y1: act.y1,
+              x2: act.x2,
+              y2: act.y2,
+              style: act.style || 'curved',
+              color: act.color || 'amber',
+              label: act.label,
+              arrowEnd: act.arrowEnd !== false,
+              arrowStart: Boolean(act.arrowStart),
+              strokeWidth: 2,
+            });
+            addedEdges += 1;
+          }
+        }
+        await api.savePageCanvas(targetPageId, {
+          nodes,
+          edges,
+          strokes,
+          paths,
+          showDotGrid: existing.showDotGrid !== false,
+        });
+        setCanvasSyncVersion((v) => v + 1);
+        if (addedShapes) summaryParts.push(`${addedShapes} canvas shape${addedShapes > 1 ? 's' : ''}`);
+        if (addedEdges) summaryParts.push(`${addedEdges} arrow${addedEdges > 1 ? 's' : ''}`);
+      }
+
+      if ((blockActions.length || updateActions.length || replaceActions.length) && targetPageId) {
+        const detail = await api.getPage(targetPageId);
+        let nextBlocks: PageBlock[] = [...(detail.blocks || [])];
+
+        if (replaceActions.length) {
+          const lastReplace = replaceActions[replaceActions.length - 1];
+          nextBlocks = (lastReplace.blocks || []).map((raw, i) => ({
+            id: makeId('blk'),
+            pageId: targetPageId!,
+            type: raw.type || 'paragraph',
+            content: raw.content || '',
+            props: raw.props || {},
+            sortOrder: i,
+          }));
+          summaryParts.push(`refreshed page (${nextBlocks.length} blocks)`);
+        } else {
+          if (updateActions.length) {
+            let updatedCount = 0;
+            nextBlocks = nextBlocks.map((b) => {
+              const ua = updateActions.find((u) => u.blockId === b.id);
+              if (!ua) return b;
+              updatedCount += 1;
+              return {
+                ...b,
+                type: ua.blockType || b.type,
+                content: ua.content !== undefined ? ua.content : b.content,
+                props: ua.props ? { ...b.props, ...ua.props } : b.props,
+              };
+            });
+            if (updatedCount) summaryParts.push(`updated ${updatedCount} block${updatedCount > 1 ? 's' : ''}`);
+          }
+
+          if (blockActions.length) {
+            const addedBlocks: PageBlock[] = [];
+            for (const ba of blockActions) {
+              for (const raw of ba.blocks || []) {
+                addedBlocks.push({
+                  id: makeId('blk'),
+                  pageId: targetPageId,
+                  type: raw.type || 'paragraph',
+                  content: raw.content || '',
+                  props: raw.props || {},
+                  sortOrder: 0,
+                });
+              }
+            }
+            if (addedBlocks.length) {
+              // Insert directly AFTER the user's active/cursor block instead of always at the bottom!
+              const cursorIdx = cursorInfo.activeBlockId
+                ? nextBlocks.findIndex((b) => b.id === cursorInfo.activeBlockId)
+                : -1;
+              if (cursorIdx >= 0) {
+                nextBlocks = [
+                  ...nextBlocks.slice(0, cursorIdx + 1),
+                  ...addedBlocks,
+                  ...nextBlocks.slice(cursorIdx + 1),
+                ];
+              } else {
+                nextBlocks = [...nextBlocks, ...addedBlocks];
+              }
+              summaryParts.push(`${addedBlocks.length} page block${addedBlocks.length > 1 ? 's' : ''}`);
+            }
+          }
+        }
+
+        const normalized = nextBlocks.map((b, i) => ({ ...b, sortOrder: i }));
+        const updated = await api.saveBlocks(targetPageId, normalized);
+        setActivePage(updated);
+        setPageSyncVersion((v) => v + 1);
+      }
+
+      for (const ta of taskActions) {
+        if (!ta.title?.trim()) continue;
+        await handleCreateTask({
+          title: ta.title.trim(),
+          description: ta.description || '',
+          priority: ta.priority || 'medium',
+          status: ta.status || 'todo',
+          dueDate: ta.dueDate || null,
+          pageId: targetPageId,
+        });
+        summaryParts.push('task');
+      }
+
+      if (summaryParts.length) {
+        notify(`Ont Ai ${summaryParts.join(', ')}`);
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activePage?.id, pages, notify]
+  );
+
+  const handleInsertArtifactIntoPage = async (kind: 'visual' | 'deck', data: unknown) => {
+    if (!activePage) return;
+    const detail = await api.getPage(activePage.id);
+    const newBlock: PageBlock = {
+      id: makeId('blk'),
+      pageId: activePage.id,
+      type: kind,
+      content: '',
+      props: kind === 'visual' ? { visualData: data as PageBlock['props']['visualData'] } : { deckData: data as PageBlock['props']['deckData'] },
+      sortOrder: (detail.blocks || []).length,
+    };
+    const nextBlocks = [...(detail.blocks || []), newBlock];
+    const updated = await api.saveBlocks(activePage.id, nextBlocks);
+    setActivePage(updated);
+    setPageSyncVersion((v) => v + 1);
+    notify(`Inserted ${kind === 'deck' ? 'Slide Deck' : 'Visual Diagram'} into "${detail.title}"`);
   };
 
   const handleSaveSettings = async (patch: Partial<WorkspaceSettings>) => {
@@ -429,6 +692,7 @@ export default function App() {
           onOpenSearch={() => setPaletteOpen(true)}
           onOpenPaste={() => setPasteOpen(true)}
           onOpenOntAi={() => setOntAiOpen(true)}
+          onOpenMcp={() => setMcpOpen(true)}
           onCreatePage={handleCreatePage}
           onToggleFavorite={(p) => handleUpdatePage(p.id, { isFavorite: !p.isFavorite })}
           onTrashPage={handleTrashPage}
@@ -513,6 +777,9 @@ export default function App() {
             onUpdateTask={handleUpdateTask}
             onDeleteTask={handleDeleteTask}
             onOpenPage={(pageId) => setRoute({ view: 'page', pageId })}
+            onAskAi={handleOpenAiWithContext}
+            externalSyncVersion={pageSyncVersion}
+            canvasSyncVersion={canvasSyncVersion}
             onRegisterActions={(acts) => {
               editorActionsRef.current = acts;
             }}
@@ -523,6 +790,23 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {/* Docked Resizable Ont Ai Panel (flex sibling so resizing adjusts main canvas!) */}
+      <OntAiPanel
+        open={ontAiOpen}
+        settings={settings}
+        activePage={activePage}
+        tasks={tasks}
+        media={media}
+        keysRevision={aiKeysRevision}
+        studioSeed={aiStudioSeed}
+        onClose={() => setOntAiOpen(false)}
+        onUpdateSettings={handleSaveSettings}
+        onInsertMarkdownIntoPage={handleInsertMarkdownIntoPage}
+        onInsertArtifactIntoPage={handleInsertArtifactIntoPage}
+        onExecuteActions={handleExecuteAiActions}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
 
       {/* Modals */}
       <CommandPalette
@@ -584,23 +868,10 @@ export default function App() {
         <OntAiBubble open={ontAiOpen} onToggle={() => setOntAiOpen((v) => !v)} />
       ) : null}
 
-      {/* Ont Ai Slide-over Side Panel */}
-      <OntAiPanel
-        open={ontAiOpen}
-        settings={settings}
-        activePage={activePage}
-        tasks={tasks}
-        media={media}
-        keysRevision={aiKeysRevision}
-        onClose={() => setOntAiOpen(false)}
-        onUpdateSettings={handleSaveSettings}
-        onInsertMarkdownIntoPage={handleInsertMarkdownIntoPage}
-        onOpenSettings={() => setSettingsOpen(true)}
-      />
-
       {/* Premiere Pro-style Rectangular Essential Bar (Ctrl+Space) */}
       <EssentialBar
         open={essentialOpen}
+        anchorPos={essentialAnchor}
         onClose={() => setEssentialOpen(false)}
         pages={pages}
         tasks={tasks}
@@ -615,10 +886,13 @@ export default function App() {
         onToggleOntAi={() => setOntAiOpen((v) => !v)}
         onToggleFreeWrite={() => editorActionsRef.current?.toggleFreeWrite()}
         onToggleComments={() => editorActionsRef.current?.toggleComments()}
+        onOpenMcp={() => setMcpOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
         onExportPdf={() => editorActionsRef.current?.exportPdf()}
         onExportMd={() => editorActionsRef.current?.exportMd()}
       />
+
+      <McpModal open={mcpOpen} onClose={() => setMcpOpen(false)} />
 
       {/* OTA Update Floating Banner (Windows desktop app) */}
       {!otaDismissed ? (

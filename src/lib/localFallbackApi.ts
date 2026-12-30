@@ -621,6 +621,7 @@ export const localFallbackApi = {
       gemini: { provider: 'gemini', hasKey: false, maskedKey: '' },
       openrouter: { provider: 'openrouter', hasKey: false, maskedKey: '' },
       nvidia: { provider: 'nvidia', hasKey: false, maskedKey: '' },
+      openai: { provider: 'openai', hasKey: false, maskedKey: '' },
     } as Record<AiProvider, AiKeyStatus>,
     models: [] as AiModelInfo[],
     settings: { ...DEFAULT_SETTINGS, ...loadJson<Partial<WorkspaceSettings>>(KEY_SETTINGS, {}) },
@@ -631,6 +632,7 @@ export const localFallbackApi = {
       gemini: { provider: 'gemini', hasKey: false, maskedKey: '' },
       openrouter: { provider: 'openrouter', hasKey: false, maskedKey: '' },
       nvidia: { provider: 'nvidia', hasKey: false, maskedKey: '' },
+      openai: { provider: 'openai', hasKey: false, maskedKey: '' },
     } as Record<AiProvider, AiKeyStatus>,
   }),
   refreshAiModels: async () => ({
@@ -639,12 +641,14 @@ export const localFallbackApi = {
       gemini: { ok: false, count: 0, error: 'Use Ontorage Windows app for Ont Ai' },
       openrouter: { ok: false, count: 0, error: 'Use Ontorage Windows app for Ont Ai' },
       nvidia: { ok: false, count: 0, error: 'Use Ontorage Windows app for Ont Ai' },
+      openai: { ok: false, count: 0, error: 'Use Ontorage Windows app for Ont Ai' },
     } as Record<AiProvider, { ok: boolean; count: number; freeChatCount?: number; error?: string }>,
     models: [] as AiModelInfo[],
     keys: {
       gemini: { provider: 'gemini', hasKey: false, maskedKey: '' },
       openrouter: { provider: 'openrouter', hasKey: false, maskedKey: '' },
       nvidia: { provider: 'nvidia', hasKey: false, maskedKey: '' },
+      openai: { provider: 'openai', hasKey: false, maskedKey: '' },
     } as Record<AiProvider, AiKeyStatus>,
   }),
   listAiChats: async (): Promise<AiChatSummary[]> => [],
@@ -656,7 +660,16 @@ export const localFallbackApi = {
   }),
   getAiMessages: async (): Promise<AiMessage[]> => [],
   deleteAiChat: async () => ({ ok: true }),
+  parseAiAttachment: async () => {
+    throw new Error('Attachment parsing requires the Ontorage desktop app or local server.');
+  },
   sendAiChat: async () => {
     throw new Error('Ont Ai requires the Ontorage Windows desktop app or local server (API keys stay private on your PC, not on Firebase Hosting).');
+  },
+  generateAiVisual: async () => {
+    throw new Error('Ont Ai visual generation requires the Ontorage desktop app or local server.');
+  },
+  generateAiDeck: async () => {
+    throw new Error('Ont Ai slide deck generation requires the Ontorage desktop app or local server.');
   },
 };

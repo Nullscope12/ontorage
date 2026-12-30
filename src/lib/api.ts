@@ -11,6 +11,7 @@ import type {
   AiModelInfo,
   AiChatSummary,
   AiMessage,
+  AiAttachment,
   PageCanvasData,
   PageComment,
 } from '../types';
@@ -90,7 +91,19 @@ const serverApi = {
   deleteComment: (commentId: string) =>
     request<{ ok: boolean }>(`/api/comments/${commentId}`, { method: 'DELETE' }),
   getMcpInfo: () =>
-    request<{ mcpScript: string; dataDir: string; nodeCommand: string; exists: boolean }>('/api/mcp-info'),
+    request<{
+      running?: boolean;
+      port?: number;
+      httpUrl?: string;
+      sseUrl?: string;
+      healthUrl?: string;
+      tools?: Array<{ name: string; description: string }>;
+      error?: string | null;
+      mcpScript: string;
+      dataDir: string;
+      nodeCommand: string;
+      exists: boolean;
+    }>('/api/mcp-info'),
   deletePage: (id: string, permanent = false) =>
     request<{ ok: boolean }>(`/api/pages/${id}${permanent ? '?permanent=true' : ''}`, {
       method: 'DELETE',
@@ -173,10 +186,19 @@ const serverApi = {
   getAiMessages: (chatId: string) => request<AiMessage[]>(`/api/ai/chats/${chatId}/messages`),
   deleteAiChat: (chatId: string) =>
     request<{ ok: boolean }>(`/api/ai/chats/${chatId}`, { method: 'DELETE' }),
+  parseAiAttachment: (file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return request<AiAttachment>('/api/ai/parse-attachment', {
+      method: 'POST',
+      body: fd,
+    });
+  },
   sendAiChat: (payload: {
     chatId?: string | null;
     message: string;
     contextText?: string;
+    attachments?: AiAttachment[];
     selectedModel?: string;
     autoFreeOnly?: boolean;
   }) =>
@@ -185,6 +207,34 @@ const serverApi = {
       userMessage: AiMessage;
       assistantMessage: AiMessage;
     }>('/api/ai/chat', { method: 'POST', body: JSON.stringify(payload) }),
+  generateAiVisual: (payload: {
+    chatId?: string | null;
+    prompt: string;
+    contextText?: string;
+    attachments?: AiAttachment[];
+    options?: Record<string, unknown>;
+    selectedModel?: string;
+    autoFreeOnly?: boolean;
+  }) =>
+    request<{
+      chatId: string;
+      userMessage: AiMessage;
+      assistantMessage: AiMessage;
+    }>('/api/ai/generate-visual', { method: 'POST', body: JSON.stringify(payload) }),
+  generateAiDeck: (payload: {
+    chatId?: string | null;
+    prompt: string;
+    contextText?: string;
+    attachments?: AiAttachment[];
+    options?: Record<string, unknown>;
+    selectedModel?: string;
+    autoFreeOnly?: boolean;
+  }) =>
+    request<{
+      chatId: string;
+      userMessage: AiMessage;
+      assistantMessage: AiMessage;
+    }>('/api/ai/generate-deck', { method: 'POST', body: JSON.stringify(payload) }),
 };
 
 type ApiShape = typeof serverApi;

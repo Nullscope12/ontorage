@@ -124,7 +124,111 @@ export type BlockType =
   | 'subpage'
   | 'html'
   | 'form'
+  | 'visual'
+  | 'deck'
   | 'board_ref';
+
+export type VisualType =
+  | 'flowchart'
+  | 'timeline'
+  | 'mindmap'
+  | 'comparison'
+  | 'pyramid'
+  | 'funnel'
+  | 'quadrant'
+  | 'cycle'
+  | 'bar'
+  | 'horizontal_bar'
+  | 'line'
+  | 'donut'
+  | 'kpi_grid'
+  | 'infographic'
+  | 'swot'
+  | 'roadmap'
+  | 'radar'
+  | 'venn'
+  | 'process_chevron'
+  | 'scorecard';
+
+export type VisualPalette =
+  | 'amber'
+  | 'midnight'
+  | 'emerald'
+  | 'sunset'
+  | 'ocean'
+  | 'crimson'
+  | 'mono'
+  | 'pastel'
+  | 'light';
+
+export interface VisualItem {
+  id: string;
+  label: string;
+  detail?: string;
+  value?: number;
+  delta?: string;
+  group?: string;
+  quadrant?: 'tl' | 'tr' | 'bl' | 'br';
+  icon?: string;
+}
+
+export interface VisualSpec {
+  id: string;
+  title: string;
+  subtitle?: string;
+  type: VisualType;
+  palette: VisualPalette;
+  axisLabels?: { x?: string; y?: string; top?: string; bottom?: string; left?: string; right?: string };
+  unit?: string;
+  items: VisualItem[];
+}
+
+export type SlideLayout =
+  | 'title'
+  | 'bullets'
+  | 'two_column'
+  | 'stats'
+  | 'timeline'
+  | 'table'
+  | 'quote'
+  | 'visual'
+  | 'summary';
+
+export type DeckThemeId =
+  | 'dark_studio'
+  | 'warm_editorial'
+  | 'midnight_pitch'
+  | 'clean_light'
+  | 'emerald_exec'
+  | 'sunset_creator';
+
+export interface DeckSlide {
+  id: string;
+  layout: SlideLayout;
+  title: string;
+  subtitle?: string;
+  kicker?: string;
+  bullets?: string[];
+  columns?: Array<{ heading: string; items: string[] }>;
+  stats?: Array<{ label: string; value: string; delta?: string }>;
+  table?: string[][];
+  quote?: { text: string; author?: string };
+  visual?: VisualSpec;
+  speakerNotes?: string;
+}
+
+export interface DeckSpec {
+  id: string;
+  title: string;
+  subtitle?: string;
+  theme: DeckThemeId;
+  audience?: string;
+  slides: DeckSlide[];
+}
+
+export type AiArtifact =
+  | { kind: 'visual'; data: VisualSpec }
+  | { kind: 'deck'; data: DeckSpec };
 
 export type BlockBgColor =
   | 'none'
@@ -134,7 +238,8 @@ export type BlockBgColor =
   | 'rose'
   | 'violet'
   | 'slate'
-  | 'lime';
+  | 'lime'
+  | (string & {});
 
 export interface FormField {
   id: string;
@@ -212,6 +317,8 @@ export interface BlockProps {
   formDescription?: string;
   formFields?: FormField[];
   formSubmissions?: FormSubmission[];
+  visualData?: VisualSpec;
+  deckData?: DeckSpec;
 }
 
 export interface PageBlock {
@@ -229,10 +336,18 @@ export type PageFontStyle =
   | 'sans'
   | 'jakarta'
   | 'grotesk'
+  | 'outfit'
+  | 'dmsans'
+  | 'poppins'
   | 'serif'
   | 'lora'
+  | 'playfair'
+  | 'merriweather'
   | 'hand'
-  | 'mono';
+  | 'dancing'
+  | 'mono'
+  | 'fira'
+  | (string & {});
 
 export interface PageMeta {
   id: string;
@@ -280,10 +395,12 @@ export interface WorkspaceSettings {
   aiBubbleEnabled: boolean;
   aiSelectedModel: string;
   aiAutoFreeOnly: boolean;
+  aiOpenAiBaseUrl?: string;
+  aiOpenAiModel?: string;
   workspaceFont: PageFontStyle;
 }
 
-export type AiProvider = 'gemini' | 'openrouter' | 'nvidia';
+export type AiProvider = 'gemini' | 'openrouter' | 'nvidia' | 'openai';
 
 export interface AiKeyStatus {
   provider: AiProvider;
@@ -320,6 +437,79 @@ export interface AiChatSummary {
   updatedAt: string;
 }
 
+export interface AiAttachment {
+  id: string;
+  name: string;
+  mime: string;
+  kind: 'image' | 'pdf' | 'text';
+  size: number;
+  dataUrl?: string;
+  textContent?: string;
+  pageCount?: number;
+}
+
+export type AiWorkspaceAction =
+  | {
+      type: 'add_node';
+      id?: string;
+      nodeType?: CanvasNodeType;
+      x?: number;
+      y?: number;
+      w?: number;
+      h?: number;
+      text?: string;
+      color?: CanvasColor;
+      fill?: boolean;
+      dashed?: boolean;
+      iconName?: string;
+    }
+  | {
+      type: 'add_edge';
+      fromId?: string;
+      toId?: string;
+      x1?: number;
+      y1?: number;
+      x2?: number;
+      y2?: number;
+      style?: CanvasEdge['style'];
+      color?: CanvasColor;
+      label?: string;
+      arrowEnd?: boolean;
+      arrowStart?: boolean;
+    }
+  | { type: 'clear_canvas' }
+  | {
+      type: 'add_blocks';
+      blocks: Array<{
+        type: BlockType;
+        content?: string;
+        props?: BlockProps;
+      }>;
+    }
+  | {
+      type: 'update_block';
+      blockId: string;
+      blockType?: BlockType;
+      content?: string;
+      props?: BlockProps;
+    }
+  | {
+      type: 'replace_blocks';
+      blocks: Array<{
+        type: BlockType;
+        content?: string;
+        props?: BlockProps;
+      }>;
+    }
+  | {
+      type: 'create_task';
+      title: string;
+      description?: string;
+      priority?: TaskPriority;
+      status?: TaskStatus;
+      dueDate?: string | null;
+    };
+
 export interface AiMessage {
   id: string;
   chatId: string;
@@ -329,11 +519,16 @@ export interface AiMessage {
   modelId?: string | null;
   modelName?: string | null;
   latencyMs?: number | null;
-  meta?: { fallbackTrail?: Array<{ model: string; error: string }> };
+  meta?: {
+    fallbackTrail?: Array<{ model: string; error: string }>;
+    artifact?: AiArtifact;
+    actions?: AiWorkspaceAction[];
+    attachments?: Array<{ id: string; name: string; kind: AiAttachment['kind']; mime: string; size: number; dataUrl?: string }>;
+  };
   createdAt: string;
 }
 
-export type CanvasColor = 'amber' | 'sky' | 'emerald' | 'rose' | 'violet' | 'ink' | 'none';
+export type CanvasColor = 'amber' | 'sky' | 'emerald' | 'rose' | 'violet' | 'ink' | 'none' | (string & {});
 export type PortSide = 'top' | 'right' | 'bottom' | 'left';
 export type CanvasNodeType =
   | 'text'
@@ -371,6 +566,7 @@ export interface CanvasNode {
   fontSize?: number;
   zIndex?: number;
   linkedHeadingId?: string | null;
+  headingOffsetY?: number | null;
 }
 
 export interface CanvasEdge {
@@ -392,6 +588,8 @@ export interface CanvasEdge {
   color: CanvasColor;
   strokeWidth?: number;
   label?: string;
+  linkedHeadingId?: string | null;
+  headingOffsetY?: number | null;
 }
 
 export interface CanvasStroke {
@@ -399,12 +597,36 @@ export interface CanvasStroke {
   points: Array<[number, number]>;
   color: CanvasColor;
   width: number;
+  linkedHeadingId?: string | null;
+  headingOffsetY?: number | null;
+}
+
+export interface CanvasPathPoint {
+  x: number;
+  y: number;
+  inX?: number;
+  inY?: number;
+  outX?: number;
+  outY?: number;
+}
+
+export interface CanvasVectorPath {
+  id: string;
+  points: CanvasPathPoint[];
+  closed?: boolean;
+  color: CanvasColor;
+  fill?: boolean;
+  strokeWidth: number;
+  dashed?: boolean;
+  linkedHeadingId?: string | null;
+  headingOffsetY?: number | null;
 }
 
 export interface PageCanvasData {
   nodes: CanvasNode[];
   edges: CanvasEdge[];
   strokes: CanvasStroke[];
+  paths?: CanvasVectorPath[];
   showDotGrid?: boolean;
   updatedAt?: string | null;
 }

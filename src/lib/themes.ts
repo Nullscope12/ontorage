@@ -13,7 +13,7 @@ export interface ThemeMeta {
 export const THEMES: ThemeMeta[] = [
   {
     id: 'dark',
-    label: 'Obsidian',
+    label: 'Default',
     desc: 'Graphite dark with warm amber',
     mode: 'dark',
     swatchBg: '#151518',

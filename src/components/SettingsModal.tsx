@@ -19,7 +19,15 @@ import {
 import type { DesktopUpdateState } from '../vite-env';
 import type { AiKeyStatus, AiProvider, PageFontStyle, ThemeId, WorkspaceSettings } from '../types';
 import { api } from '../lib/api';
-import { FONT_OPTIONS } from '../lib/fonts';
+import {
+  addGoogleFont,
+  addLocalFontFile,
+  getAllFontOptions,
+  getFontCssFamily,
+  loadCustomFonts,
+  removeCustomFont,
+  type CustomFontRecord,
+} from '../lib/fonts';
 import { THEMES, applyThemeWithRipple, isLightTheme } from '../lib/themes';
 
 const AI_PROVIDERS: Array<{
@@ -45,6 +53,12 @@ const AI_PROVIDERS: Array<{
     label: 'NVIDIA NIM',
     placeholder: 'nvapi-…',
     docsUrl: 'https://build.nvidia.com/explore/discover',
+  },
+  {
+    id: 'openai',
+    label: 'OpenAI-Compatible',
+    placeholder: 'sk-… (optional for Ollama/local)',
+    docsUrl: 'https://platform.openai.com/api-keys',
   },
 ];
 
@@ -77,25 +91,35 @@ export function SettingsModal({
     gemini: '',
     openrouter: '',
     nvidia: '',
+    openai: '',
   });
   const [showKey, setShowKey] = useState<Record<AiProvider, boolean>>({
     gemini: false,
     openrouter: false,
     nvidia: false,
+    openai: false,
   });
+  const [openAiBaseDraft, setOpenAiBaseDraft] = useState(settings.aiOpenAiBaseUrl || '');
+  const [openAiModelDraft, setOpenAiModelDraft] = useState(settings.aiOpenAiModel || '');
   const [keyBusy, setKeyBusy] = useState<AiProvider | 'refresh' | null>(null);
   const [keyFeedback, setKeyFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
-  const [mcpInfo, setMcpInfo] = useState<{ mcpScript: string; dataDir: string; nodeCommand: string; exists: boolean } | null>(null);
+  const [mcpInfo, setMcpInfo] = useState<{ running?: boolean; port?: number; httpUrl?: string; sseUrl?: string; mcpScript: string; dataDir: string; nodeCommand: string; exists: boolean } | null>(null);
   const [mcpClient, setMcpClient] = useState<'claude_desktop' | 'claude_code' | 'codex' | 'antigravity' | 'qoder' | 'opencode' | 'deepseek'>('claude_desktop');
   const [mcpCopied, setMcpCopied] = useState(false);
+  const [customFonts, setCustomFonts] = useState<CustomFontRecord[]>(() => loadCustomFonts());
+  const [fontNameDraft, setFontNameDraft] = useState('');
+  const [fontMsg, setFontMsg] = useState('');
+  const fontFileRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
+    setOpenAiBaseDraft(settings.aiOpenAiBaseUrl || '');
+    setOpenAiModelDraft(settings.aiOpenAiModel || '');
     api
       .getMcpInfo()
       .then((info) => setMcpInfo(info))
       .catch(() => {});
-  }, [open]);
+  }, [open, settings.aiOpenAiBaseUrl, settings.aiOpenAiModel]);
 
   useEffect(() => {
     const bridge = window.ontorageDesktop;
@@ -123,10 +147,16 @@ export function SettingsModal({
     setKeyBusy(provider);
     setKeyFeedback(null);
     try {
+      if (provider === 'openai') {
+        await onSave({
+          aiOpenAiBaseUrl: openAiBaseDraft.trim(),
+          aiOpenAiModel: openAiModelDraft.trim(),
+        });
+      }
       const res = await api.updateAiKeys({ [provider]: value });
       setAiKeys(res.keys);
       setKeyDrafts((prev) => ({ ...prev, [provider]: '' }));
-      if (value) {
+      if (value || (provider === 'openai' && openAiBaseDraft.trim())) {
         const refreshed = await api.refreshAiModels();
         const r = refreshed.results[provider];
         setKeyFeedback(
@@ -267,25 +297,123 @@ export function SettingsModal({
             </div>
           </div>
 
-          {/* Workspace Font */}
-          <div className="flex items-center justify-between gap-4">
-            <div>
-              <div className="text-[13.5px] font-medium text-[var(--ink)]">Workspace Font</div>
-              <div className="text-[12px] text-[var(--ink-muted)]">
-                Choose the typography across Ontorage. Pages can also pick their own font.
+          {/* Workspace Font (14 offline-bundled + custom downloaded/uploaded fonts) */}
+          <div className="flex flex-col gap-2.5">
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <div className="text-[13.5px] font-medium text-[var(--ink)]">Workspace Font</div>
+                <div className="text-[12px] text-[var(--ink-muted)]">
+                  14 offline-bundled fonts included — or download any Google Font / upload a local font file.
+                </div>
               </div>
+              <select
+                value={settings.workspaceFont || 'sans'}
+                onChange={(e) => {
+                  const nextFont = e.target.value as PageFontStyle;
+                  document.documentElement.style.setProperty('--font-workspace', getFontCssFamily(nextFont));
+                  onSave({ workspaceFont: nextFont });
+                }}
+                className="input-field rounded-lg px-2.5 py-1.5 text-[12.5px] min-w-[185px]"
+              >
+                {getAllFontOptions().map((f) => (
+                  <option key={f.id} value={f.id} className="bg-[var(--bg-elevated)]">
+                    {f.label} ({f.category})
+                  </option>
+                ))}
+              </select>
             </div>
-            <select
-              value={settings.workspaceFont || 'sans'}
-              onChange={(e) => onSave({ workspaceFont: e.target.value as PageFontStyle })}
-              className="input-field rounded-lg px-2.5 py-1.5 text-[12.5px] min-w-[165px]"
-            >
-              {FONT_OPTIONS.map((f) => (
-                <option key={f.id} value={f.id} className="bg-[var(--bg-elevated)]">
-                  {f.label} ({f.desc})
-                </option>
-              ))}
-            </select>
+
+            <div className="p-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] flex flex-col gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <input
+                  type="text"
+                  value={fontNameDraft}
+                  onChange={(e) => setFontNameDraft(e.target.value)}
+                  onKeyDown={async (e) => {
+                    if (e.key === 'Enter' && fontNameDraft.trim()) {
+                      e.preventDefault();
+                      try {
+                        const rec = await addGoogleFont(fontNameDraft);
+                        setCustomFonts(loadCustomFonts());
+                        setFontNameDraft('');
+                        setFontMsg(`Loaded "${rec.label}" from Google Fonts!`);
+                      } catch (err) {
+                        setFontMsg(err instanceof Error ? err.message : 'Failed to load font');
+                      }
+                    }
+                  }}
+                  placeholder="Download Google Font (e.g. Syne, Pacifico, Roboto Slab)…"
+                  className="flex-1 min-w-[180px] input-field rounded-lg px-2.5 py-1.5 text-[11.5px]"
+                />
+                <button
+                  type="button"
+                  disabled={!fontNameDraft.trim()}
+                  onClick={async () => {
+                    try {
+                      const rec = await addGoogleFont(fontNameDraft);
+                      setCustomFonts(loadCustomFonts());
+                      setFontNameDraft('');
+                      setFontMsg(`Loaded "${rec.label}"!`);
+                    } catch (err) {
+                      setFontMsg(err instanceof Error ? err.message : 'Failed to load font');
+                    }
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg text-[11.5px] btn-primary cursor-pointer disabled:opacity-45"
+                >
+                  Download
+                </button>
+                <button
+                  type="button"
+                  onClick={() => fontFileRef.current?.click()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11.5px] border border-[var(--border-strong)] text-[var(--ink)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                >
+                  <Upload className="w-3 h-3" /> .ttf/.woff2
+                </button>
+                <input
+                  ref={fontFileRef}
+                  type="file"
+                  accept=".ttf,.otf,.woff,.woff2"
+                  className="hidden"
+                  onChange={async (e) => {
+                    const f = e.target.files?.[0];
+                    if (!f) return;
+                    try {
+                      const rec = await addLocalFontFile(f);
+                      setCustomFonts(loadCustomFonts());
+                      setFontMsg(`Imported local font "${rec.label}"!`);
+                    } catch (err) {
+                      setFontMsg(err instanceof Error ? err.message : 'Import failed');
+                    }
+                    e.target.value = '';
+                  }}
+                />
+              </div>
+              {fontMsg ? <div className="text-[11px] text-[var(--success)]">{fontMsg}</div> : null}
+              {customFonts.length > 0 ? (
+                <div className="flex flex-wrap gap-1.5">
+                  {customFonts.map((cf) => (
+                    <span
+                      key={cf.id}
+                      className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[var(--bg-input)] border border-[var(--border-subtle)] text-[11px]"
+                      style={{ fontFamily: `'${cf.family}', sans-serif` }}
+                    >
+                      {cf.label}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          removeCustomFont(cf.id);
+                          setCustomFonts(loadCustomFonts());
+                        }}
+                        className="text-[var(--ink-muted)] hover:text-[var(--danger)] cursor-pointer"
+                        title="Remove custom font"
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              ) : null}
+            </div>
           </div>
 
           {/* Toggles */}
@@ -375,6 +503,25 @@ export function SettingsModal({
                           {st?.hasKey ? st.maskedKey : 'Not set'}
                         </span>
                       </div>
+
+                      {prov.id === 'openai' ? (
+                        <div className="flex flex-col gap-1.5">
+                          <input
+                            type="text"
+                            value={openAiBaseDraft}
+                            onChange={(e) => setOpenAiBaseDraft(e.target.value)}
+                            placeholder="Base URL (e.g. https://api.groq.com/openai/v1 or http://localhost:11434/v1)"
+                            className="w-full input-field rounded-lg px-2.5 py-1.5 text-[11.5px] font-mono-ui"
+                          />
+                          <input
+                            type="text"
+                            value={openAiModelDraft}
+                            onChange={(e) => setOpenAiModelDraft(e.target.value)}
+                            placeholder="Optional Model ID override"
+                            className="w-full input-field rounded-lg px-2.5 py-1.5 text-[11.5px] font-mono-ui"
+                          />
+                        </div>
+                      ) : null}
 
                       <div className="flex items-center gap-1.5">
                         <div className="relative flex-1 min-w-0">
@@ -510,38 +657,20 @@ export function SettingsModal({
               ))}
             </div>
             {(() => {
-              const cmd = mcpInfo?.nodeCommand || 'node';
-              const script = (mcpInfo?.mcpScript || 'mcp/ontorage-mcp.mjs').replace(/\\/g, '/');
-              const dataDir = (mcpInfo?.dataDir || 'data').replace(/\\/g, '/');
+              const httpUrl = mcpInfo?.httpUrl || `http://127.0.0.1:${mcpInfo?.port || 3046}/mcp`;
               const snippet =
                 mcpClient === 'claude_code'
-                  ? `claude mcp add ontorage -e ONTORAGE_DATA_DIR="${dataDir}" -- "${cmd}" "${script}"`
+                  ? `claude mcp add --transport http ontorage ${httpUrl}`
                   : mcpClient === 'codex'
-                  ? `[mcp_servers.ontorage]\ncommand = "${cmd.replace(/\\/g, '/')}"\nargs = ["${script}"]\n\n[mcp_servers.ontorage.env]\nONTORAGE_DATA_DIR = "${dataDir}"`
+                  ? `[mcp_servers.ontorage]\nurl = "${httpUrl}"`
                   : mcpClient === 'opencode'
                   ? JSON.stringify(
-                      {
-                        mcp: {
-                          ontorage: {
-                            type: 'local',
-                            command: [cmd.replace(/\\/g, '/'), script],
-                            environment: { ONTORAGE_DATA_DIR: dataDir },
-                          },
-                        },
-                      },
+                      { mcp: { ontorage: { type: 'remote', url: httpUrl } } },
                       null,
                       2
                     )
                   : JSON.stringify(
-                      {
-                        mcpServers: {
-                          ontorage: {
-                            command: cmd.replace(/\\/g, '/'),
-                            args: [script],
-                            env: { ONTORAGE_DATA_DIR: dataDir },
-                          },
-                        },
-                      },
+                      { mcpServers: { ontorage: { url: httpUrl, type: 'http' } } },
                       null,
                       2
                     );
@@ -609,7 +738,7 @@ export function SettingsModal({
                   Windows App & OTA Updates
                 </span>
                 <span className="text-[11px] font-mono-ui text-[var(--ink-muted)]">
-                  v{desktopInfo?.version || '1.1.0'}
+                  v{desktopInfo?.version || '1.2.0'}
                 </span>
               </div>
               {updateState?.message ? (

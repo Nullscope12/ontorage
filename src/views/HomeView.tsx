@@ -111,7 +111,7 @@ export function HomeView({
 
   return (
     <div className="h-full overflow-y-auto">
-      <div className="max-w-[1040px] mx-auto px-6 sm:px-10 py-10 flex flex-col gap-9 animate-in">
+      <div className="max-w-[1320px] mx-auto px-6 sm:px-10 py-10 flex flex-col gap-9 animate-in">
         {/* Header */}
         <header className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
           <div>
