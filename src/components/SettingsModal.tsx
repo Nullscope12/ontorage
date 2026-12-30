@@ -1,9 +1,50 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { X, Download, Upload, Sun, Moon, Check, RefreshCw } from 'lucide-react';
+import {
+  X,
+  Download,
+  Upload,
+  Sun,
+  Moon,
+  Check,
+  RefreshCw,
+  KeyRound,
+  Eye,
+  EyeOff,
+  Trash2,
+  ExternalLink,
+  Loader2,
+  AlertCircle,
+} from 'lucide-react';
 import type { DesktopUpdateState } from '../vite-env';
-import type { PageFontStyle, WorkspaceSettings } from '../types';
+import type { AiKeyStatus, AiProvider, PageFontStyle, WorkspaceSettings } from '../types';
 import { api } from '../lib/api';
 import { FONT_OPTIONS } from '../lib/fonts';
+
+const AI_PROVIDERS: Array<{
+  id: AiProvider;
+  label: string;
+  placeholder: string;
+  docsUrl: string;
+}> = [
+  {
+    id: 'gemini',
+    label: 'Google Gemini',
+    placeholder: 'AIzaSy…',
+    docsUrl: 'https://aistudio.google.com/apikey',
+  },
+  {
+    id: 'openrouter',
+    label: 'OpenRouter',
+    placeholder: 'sk-or-v1-…',
+    docsUrl: 'https://openrouter.ai/keys',
+  },
+  {
+    id: 'nvidia',
+    label: 'NVIDIA NIM',
+    placeholder: 'nvapi-…',
+    docsUrl: 'https://build.nvidia.com/explore/discover',
+  },
+];
 
 interface SettingsModalProps {
   open: boolean;
@@ -11,6 +52,7 @@ interface SettingsModalProps {
   onClose: () => void;
   onSave: (patch: Partial<WorkspaceSettings>) => Promise<void>;
   onReloadWorkspace: () => Promise<void>;
+  onAiKeysChanged?: () => void;
 }
 
 export function SettingsModal({
@@ -19,23 +61,101 @@ export function SettingsModal({
   onClose,
   onSave,
   onReloadWorkspace,
+  onAiKeysChanged,
 }: SettingsModalProps) {
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const isDesktop = Boolean(window.ontorageDesktop?.isDesktop);
   const [statusMsg, setStatusMsg] = useState('');
   const [desktopInfo, setDesktopInfo] = useState<{ version: string; dataDir: string; isPackaged: boolean } | null>(null);
   const [updateState, setUpdateState] = useState<DesktopUpdateState | null>(null);
 
+  // Desktop BYO API keys state
+  const [aiKeys, setAiKeys] = useState<Record<AiProvider, AiKeyStatus> | null>(null);
+  const [keyDrafts, setKeyDrafts] = useState<Record<AiProvider, string>>({
+    gemini: '',
+    openrouter: '',
+    nvidia: '',
+  });
+  const [showKey, setShowKey] = useState<Record<AiProvider, boolean>>({
+    gemini: false,
+    openrouter: false,
+    nvidia: false,
+  });
+  const [keyBusy, setKeyBusy] = useState<AiProvider | 'refresh' | null>(null);
+  const [keyFeedback, setKeyFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
   useEffect(() => {
     const bridge = window.ontorageDesktop;
     if (!bridge || !open) return;
-    bridge.getInfo().then((info) => {
-      setDesktopInfo({ version: info.version, dataDir: info.dataDir, isPackaged: info.isPackaged });
-      setUpdateState(info.updateState);
-    }).catch(() => {});
+    bridge
+      .getInfo()
+      .then((info) => {
+        setDesktopInfo({ version: info.version, dataDir: info.dataDir, isPackaged: info.isPackaged });
+        setUpdateState(info.updateState);
+      })
+      .catch(() => {});
+    api
+      .getAiStatus()
+      .then((st) => setAiKeys(st.keys))
+      .catch(() => {});
+    setKeyFeedback(null);
     return bridge.onUpdateStatus((st) => setUpdateState(st));
   }, [open]);
 
   if (!open) return null;
+
+  const handleSaveAiKey = async (provider: AiProvider, rawValue?: string) => {
+    const value = (rawValue !== undefined ? rawValue : keyDrafts[provider]).trim();
+    const meta = AI_PROVIDERS.find((p) => p.id === provider)!;
+    setKeyBusy(provider);
+    setKeyFeedback(null);
+    try {
+      const res = await api.updateAiKeys({ [provider]: value });
+      setAiKeys(res.keys);
+      setKeyDrafts((prev) => ({ ...prev, [provider]: '' }));
+      if (value) {
+        const refreshed = await api.refreshAiModels();
+        const r = refreshed.results[provider];
+        setKeyFeedback(
+          r?.ok
+            ? { kind: 'ok', text: `${meta.label} saved — ${r.freeChatCount ?? r.count} free models loaded.` }
+            : { kind: 'err', text: `${meta.label} saved, but model sync failed: ${r?.error || 'check key'}` }
+        );
+      } else {
+        setKeyFeedback({ kind: 'ok', text: `${meta.label} API key removed.` });
+      }
+      onAiKeysChanged?.();
+    } catch (err) {
+      setKeyFeedback({ kind: 'err', text: err instanceof Error ? err.message : 'Failed to save key' });
+    } finally {
+      setKeyBusy(null);
+    }
+  };
+
+  const handleRefreshAiModels = async () => {
+    setKeyBusy('refresh');
+    setKeyFeedback(null);
+    try {
+      const refreshed = await api.refreshAiModels();
+      setAiKeys(refreshed.keys);
+      const summary = AI_PROVIDERS.map((p) => {
+        const r = refreshed.results[p.id];
+        return r?.ok ? `${p.label.split(' ').pop()}: ${r.freeChatCount ?? r.count}` : null;
+      })
+        .filter(Boolean)
+        .join(' · ');
+      setKeyFeedback(
+        summary
+          ? { kind: 'ok', text: `Synced free models — ${summary}` }
+          : { kind: 'err', text: 'No configured providers responded. Add a valid key above.' }
+      );
+      onAiKeysChanged?.();
+    } catch (err) {
+      setKeyFeedback({ kind: 'err', text: err instanceof Error ? err.message : 'Refresh failed' });
+    } finally {
+      setKeyBusy(null);
+    }
+  };
 
   const handleExport = async () => {
     const data = await api.exportWorkspace();
@@ -73,15 +193,15 @@ export function SettingsModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-[520px] rounded-2xl surface-elevated overflow-hidden">
-        <div className="px-5 py-4 border-b border-[var(--border-subtle)] flex items-center justify-between">
+      <div className="w-full max-w-[540px] max-h-[90vh] rounded-2xl surface-elevated overflow-hidden flex flex-col">
+        <div className="px-5 py-4 border-b border-[var(--border-subtle)] flex items-center justify-between shrink-0">
           <h2 className="text-[15px] font-semibold m-0 text-[var(--ink)]">Workspace Settings</h2>
           <button type="button" onClick={onClose} className="p-1 rounded-lg btn-ghost cursor-pointer">
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="p-5 flex flex-col gap-5">
+        <div className="p-5 flex flex-col gap-5 overflow-y-auto">
           {/* Theme */}
           <div className="flex items-center justify-between gap-4">
             <div>
@@ -165,11 +285,161 @@ export function SettingsModal({
             onChange={(v) => onSave({ aiAutoFreeOnly: v })}
           />
 
+          {/* Desktop-only Bring-Your-Own API Keys */}
+          {isDesktop ? (
+            <div className="pt-4 border-t border-[var(--border-subtle)] flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <KeyRound className="w-4 h-4 text-[var(--accent)]" />
+                  <span className="text-[13px] font-medium text-[var(--ink)]">
+                    Ont Ai API Keys
+                  </span>
+                </div>
+                <span className="text-[10.5px] font-mono-ui px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)]">
+                  Desktop · Local only
+                </span>
+              </div>
+              <p className="text-[12px] text-[var(--ink-muted)] m-0 leading-relaxed">
+                Paste your own API keys to use Ont Ai on this PC. Keys are stored locally inside{' '}
+                <code className="font-mono-ui text-[11px]">
+                  {desktopInfo?.dataDir ? `${desktopInfo.dataDir}\\ontorage.db` : '%APPDATA%\\Ontorage\\data\\ontorage.db'}
+                </code>{' '}
+                and are never returned in full to the UI.
+              </p>
+
+              <div className="flex flex-col gap-2.5">
+                {AI_PROVIDERS.map((prov) => {
+                  const st = aiKeys?.[prov.id];
+                  const draft = keyDrafts[prov.id];
+                  const visible = showKey[prov.id];
+                  const isBusy = keyBusy === prov.id;
+                  return (
+                    <div
+                      key={prov.id}
+                      className="p-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] flex flex-col gap-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="text-[12.5px] font-medium text-[var(--ink)]">
+                            {prov.label}
+                          </span>
+                          <a
+                            href={prov.docsUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 text-[11px] text-[var(--ink-muted)] hover:text-[var(--accent)] no-underline"
+                          >
+                            Get key <ExternalLink className="w-2.5 h-2.5" />
+                          </a>
+                        </div>
+                        <span
+                          className={`text-[11px] font-mono-ui shrink-0 ${
+                            st?.hasKey ? 'text-[var(--success)]' : 'text-[var(--ink-muted)]'
+                          }`}
+                        >
+                          {st?.hasKey ? st.maskedKey : 'Not set'}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <div className="relative flex-1 min-w-0">
+                          <input
+                            type={visible ? 'text' : 'password'}
+                            value={draft}
+                            onChange={(e) =>
+                              setKeyDrafts((prev) => ({ ...prev, [prov.id]: e.target.value }))
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && draft.trim()) {
+                                e.preventDefault();
+                                handleSaveAiKey(prov.id);
+                              }
+                            }}
+                            placeholder={
+                              st?.hasKey
+                                ? `Paste new ${prov.label} key to replace…`
+                                : `Paste ${prov.label} key (${prov.placeholder})`
+                            }
+                            className="w-full input-field rounded-lg pl-2.5 pr-8 py-1.5 text-[12px] font-mono-ui"
+                            autoComplete="off"
+                            spellCheck={false}
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setShowKey((prev) => ({ ...prev, [prov.id]: !prev[prov.id] }))
+                            }
+                            className="p-1 rounded text-[var(--ink-muted)] hover:text-[var(--ink)] absolute right-1.5 top-1/2 -translate-y-1/2 cursor-pointer"
+                            title={visible ? 'Hide key' : 'Show key'}
+                          >
+                            {visible ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                          </button>
+                        </div>
+
+                        <button
+                          type="button"
+                          disabled={isBusy || !draft.trim()}
+                          onClick={() => handleSaveAiKey(prov.id)}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-[12px] btn-primary cursor-pointer disabled:opacity-45 shrink-0"
+                        >
+                          {isBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : null}
+                          Save
+                        </button>
+
+                        {st?.hasKey ? (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleSaveAiKey(prov.id, '')}
+                            className="p-1.5 rounded-lg text-[var(--ink-muted)] hover:text-[var(--danger)] hover:bg-red-500/10 cursor-pointer shrink-0 disabled:opacity-45"
+                            title={`Remove ${prov.label} key`}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  disabled={keyBusy === 'refresh'}
+                  onClick={handleRefreshAiModels}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] border border-[var(--border-strong)] text-[var(--ink)] hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${keyBusy === 'refresh' ? 'animate-spin' : ''}`} />
+                  Sync Free Models
+                </button>
+                {keyFeedback ? (
+                  <div
+                    className={`inline-flex items-center gap-1.5 text-[11.5px] ${
+                      keyFeedback.kind === 'ok' ? 'text-[var(--success)]' : 'text-[var(--danger)]'
+                    }`}
+                  >
+                    {keyFeedback.kind === 'ok' ? (
+                      <Check className="w-3.5 h-3.5 shrink-0" />
+                    ) : (
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span>{keyFeedback.text}</span>
+                  </div>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+
           {/* Backup */}
           <div className="pt-4 border-t border-[var(--border-subtle)] flex flex-col gap-2.5">
             <div className="text-[13px] font-medium text-[var(--ink)]">Data & Backup</div>
             <p className="text-[12px] text-[var(--ink-muted)] m-0">
-              Everything is stored locally in <code className="font-mono-ui text-[11px]">data/ontorage.db</code>. Export a full JSON snapshot anytime.
+              Everything is stored locally in{' '}
+              <code className="font-mono-ui text-[11px]">
+                {desktopInfo?.dataDir ? `${desktopInfo.dataDir}\\ontorage.db` : 'data/ontorage.db'}
+              </code>
+              . Export a full JSON snapshot anytime.
             </p>
             <div className="flex items-center gap-2 pt-1">
               <button
@@ -196,14 +466,14 @@ export function SettingsModal({
           </div>
 
           {/* Desktop & OTA Updates (shown in Windows Electron app) */}
-          {window.ontorageDesktop?.isDesktop ? (
+          {isDesktop ? (
             <div className="pt-4 border-t border-[var(--border-subtle)] flex flex-col gap-2">
               <div className="flex items-center justify-between">
                 <span className="text-[13px] font-medium text-[var(--ink)]">
                   Windows App & OTA Updates
                 </span>
                 <span className="text-[11px] font-mono-ui text-[var(--ink-muted)]">
-                  v{desktopInfo?.version || '1.0.0'}
+                  v{desktopInfo?.version || '1.0.1'}
                 </span>
               </div>
               {updateState?.message ? (

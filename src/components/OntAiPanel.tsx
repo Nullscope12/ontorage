@@ -44,9 +44,11 @@ interface OntAiPanelProps {
   activePage: PageDetail | null;
   tasks: TaskItem[];
   media: MediaItem[];
+  keysRevision?: number;
   onClose: () => void;
   onUpdateSettings: (patch: Partial<WorkspaceSettings>) => Promise<void>;
   onInsertMarkdownIntoPage: (markdown: string) => Promise<void>;
+  onOpenSettings?: () => void;
 }
 
 export function OntAiPanel({
@@ -55,12 +57,15 @@ export function OntAiPanel({
   activePage,
   tasks,
   media,
+  keysRevision = 0,
   onClose,
   onUpdateSettings,
   onInsertMarkdownIntoPage,
+  onOpenSettings,
 }: OntAiPanelProps) {
   const [tab, setTab] = useState<'chat' | 'models'>('chat');
   const [models, setModels] = useState<AiModelInfo[]>([]);
+  const [hasAnyKey, setHasAnyKey] = useState<boolean>(true);
   const [chats, setChats] = useState<AiChatSummary[]>([]);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [messages, setMessages] = useState<AiMessage[]>([]);
@@ -83,7 +88,7 @@ export function OntAiPanel({
 
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
 
-  // Load AI status & chats when opened
+  // Load AI status & chats when opened (and whenever keys change in Settings)
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
@@ -91,6 +96,9 @@ export function OntAiPanel({
       .then(([status, chatList]) => {
         if (cancelled) return;
         setModels(status.models);
+        setHasAnyKey(
+          Object.values(status.keys || {}).some((k) => Boolean(k?.hasKey))
+        );
         setChats(chatList);
         if (!activeChatId && chatList[0]) {
           setActiveChatId(chatList[0].id);
@@ -103,7 +111,7 @@ export function OntAiPanel({
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
+  }, [open, keysRevision]);
 
   // Load messages when active chat changes
   useEffect(() => {
@@ -336,6 +344,25 @@ export function OntAiPanel({
 
           {/* Messages */}
           <div className="flex-1 overflow-y-auto p-3.5 flex flex-col gap-3">
+            {window.ontorageDesktop?.isDesktop && !hasAnyKey ? (
+              <div className="p-3.5 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] flex flex-col gap-2">
+                <div className="text-[12.5px] font-medium text-[var(--ink)]">
+                  Add your own API key to activate Ont Ai
+                </div>
+                <div className="text-[11.5px] text-[var(--ink-secondary)] leading-relaxed">
+                  Paste a free Gemini, OpenRouter, or NVIDIA NIM key in Settings — it stays private on this PC.
+                </div>
+                {onOpenSettings ? (
+                  <button
+                    type="button"
+                    onClick={onOpenSettings}
+                    className="self-start px-3 py-1.5 rounded-lg text-[12px] btn-primary cursor-pointer"
+                  >
+                    Open API Key Settings
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
             {messages.length === 0 ? (
               <div className="flex flex-col gap-3 py-4">
                 <div className="text-[13px] text-[var(--ink-secondary)] leading-relaxed">

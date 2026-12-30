@@ -51,6 +51,7 @@ export default function App() {
   const [pasteOpen, setPasteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [ontAiOpen, setOntAiOpen] = useState(false);
+  const [aiKeysRevision, setAiKeysRevision] = useState(0);
   const [theatreItem, setTheatreItem] = useState<MediaItem | null>(null);
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
@@ -519,6 +520,7 @@ export default function App() {
         onClose={() => setSettingsOpen(false)}
         onSave={handleSaveSettings}
         onReloadWorkspace={loadWorkspace}
+        onAiKeysChanged={() => setAiKeysRevision((v) => v + 1)}
       />
 
       {/* Draggable Ont Ai Floating Bubble (can be disabled in Settings) */}
@@ -533,9 +535,11 @@ export default function App() {
         activePage={activePage}
         tasks={tasks}
         media={media}
+        keysRevision={aiKeysRevision}
         onClose={() => setOntAiOpen(false)}
         onUpdateSettings={handleSaveSettings}
         onInsertMarkdownIntoPage={handleInsertMarkdownIntoPage}
+        onOpenSettings={() => setSettingsOpen(true)}
       />
 
       {/* Toast */}
