@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
+  DATA_DIR,
   UPLOADS_DIR,
   seedIfEmpty,
   listPages,
@@ -15,6 +16,11 @@ import {
   replacePageBlocks,
   getPageCanvas,
   savePageCanvas,
+  listPageComments,
+  createPageComment,
+  updatePageComment,
+  deletePageComment,
+  searchWorkspace,
   listTasks,
   createTask,
   updateTask,
@@ -286,6 +292,48 @@ app.put('/api/pages/:id/canvas', (req, res) => {
     return;
   }
   res.json(saved);
+});
+
+// Page & Block Comments / Notes
+app.get('/api/pages/:id/comments', (req, res) => {
+  res.json(listPageComments(req.params.id));
+});
+
+app.post('/api/pages/:id/comments', (req, res) => {
+  const created = createPageComment(req.params.id, req.body || {});
+  if (!created) {
+    res.status(404).json({ error: 'Page not found' });
+    return;
+  }
+  res.status(201).json(created);
+});
+
+app.patch('/api/comments/:id', (req, res) => {
+  const updated = updatePageComment(req.params.id, req.body || {});
+  if (!updated) {
+    res.status(404).json({ error: 'Comment not found' });
+    return;
+  }
+  res.json(updated);
+});
+
+app.delete('/api/comments/:id', (req, res) => {
+  res.json(deletePageComment(req.params.id));
+});
+
+// Unified Search & MCP Info
+app.get('/api/search', (req, res) => {
+  res.json(searchWorkspace(String(req.query.q || '')));
+});
+
+app.get('/api/mcp-info', (_req, res) => {
+  const mcpScript = path.resolve(__dirname, '..', 'mcp', 'ontorage-mcp.mjs');
+  res.json({
+    mcpScript,
+    dataDir: DATA_DIR,
+    nodeCommand: 'node',
+    exists: fs.existsSync(mcpScript),
+  });
 });
 
 app.delete('/api/pages/:id', (req, res) => {

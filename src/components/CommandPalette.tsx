@@ -12,7 +12,8 @@ import {
   CornerDownLeft,
   Sparkles,
 } from 'lucide-react';
-import type { AppRoute, MediaItem, PageMeta, TaskItem } from '../types';
+import type { AppRoute, MediaItem, PageMeta, TaskItem, ThemeId } from '../types';
+import { isLightTheme } from '../lib/themes';
 import { PLATFORM_META } from '../lib/platforms';
 import { PageIcon } from './Icons';
 
@@ -21,7 +22,7 @@ interface CommandPaletteProps {
   pages: PageMeta[];
   tasks: TaskItem[];
   media: MediaItem[];
-  theme: 'dark' | 'light';
+  theme: ThemeId;
   onClose: () => void;
   onNavigate: (route: AppRoute) => void;
   onCreatePage: () => void;
@@ -132,8 +133,8 @@ export function CommandPalette({
       {
         id: 'act-theme',
         group: 'Preferences',
-        label: `Switch to ${theme === 'dark' ? 'Light' : 'Dark'} theme`,
-        icon: theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />,
+        label: `Cycle theme (current: ${theme})`,
+        icon: isLightTheme(theme) ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />,
         run: () => {
           onToggleTheme();
           onClose();

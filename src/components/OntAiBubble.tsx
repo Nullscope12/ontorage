@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Sparkles } from 'lucide-react';
 
-const STORAGE_KEY = 'ontorage:ont-ai-bubble-pos';
+const STORAGE_KEY = 'ontorage:ont-ai-bubble-pos-v2';
 const SIZE = 54;
 const MARGIN = 14;
 
@@ -29,7 +29,7 @@ export function OntAiBubble({ open, onToggle }: OntAiBubbleProps) {
     } catch {
       // ignore
     }
-    return clampPos(window.innerWidth - SIZE - 26, window.innerHeight - SIZE - 28);
+    return clampPos(24, window.innerHeight - SIZE - 24);
   });
   const [dragging, setDragging] = useState(false);
 
@@ -105,7 +105,7 @@ export function OntAiBubble({ open, onToggle }: OntAiBubbleProps) {
         height: `${SIZE}px`,
         touchAction: 'none',
       }}
-      title="Ont Ai — click to open, drag anywhere (Ctrl+J)"
+      title="Ont Ai — click to open, drag anywhere (Alt+Space / Ctrl+J)"
       aria-label="Toggle Ont Ai side panel"
       className={`print-hide fixed z-40 rounded-full flex items-center justify-center select-none border transition-transform ${
         dragging ? 'cursor-grabbing scale-105' : 'cursor-grab hover:scale-105'

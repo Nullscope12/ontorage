@@ -42,12 +42,21 @@ import {
   Strikethrough,
   Code,
   PenLine,
+  MessageSquare,
+  Highlighter,
+  Smile,
+  LayoutTemplate,
+  ClipboardList,
+  FileCode2,
+  X,
 } from 'lucide-react';
 import type {
+  BlockBgColor,
   BlockType,
   MediaItem,
   PageBlock,
   PageCanvasData,
+  PageComment,
   PageDetail,
   PageMeta,
   TaskItem,
@@ -62,6 +71,7 @@ import {
 } from '../lib/platforms';
 import { downloadMarkdown, pageToMarkdown } from '../lib/markdownExport';
 import { FONT_OPTIONS, getPageFontClass } from '../lib/fonts';
+import { TEMPLATES, type BlockTemplate } from '../lib/templates';
 import { PAGE_ICON_CHOICES, PageIcon } from '../components/Icons';
 import { MediaPlayerCard } from '../components/MediaPlayerCard';
 import { RichPostText, hasRichSyntaxOrLink } from '../components/RichPostText';
@@ -74,8 +84,21 @@ import {
   TableBlockEditor,
   TocBlockView,
 } from '../components/NotionBlocks';
+import { HtmlBlockView, FormBlockView } from '../components/RichBlocks';
+import { EmojiVectorPicker } from '../components/EmojiVectorPicker';
+import { CommentsPane } from '../components/CommentsPane';
+import { HoverHint } from '../components/HoverPreview';
 import { PlannerView } from './PlannerView';
 import { FreeWriteCanvas } from '../components/FreeWriteCanvas';
+
+export interface PageEditorActions {
+  insertBlock: (type: BlockType) => void;
+  insertTemplate: (tpl: BlockTemplate) => void;
+  toggleFreeWrite: () => void;
+  toggleComments: () => void;
+  exportPdf: () => void;
+  exportMd: () => void;
+}
 
 interface PageEditorViewProps {
   page: PageDetail;
@@ -97,9 +120,16 @@ interface PageEditorViewProps {
   onUpdateTask: (id: string, patch: Partial<TaskItem>) => Promise<void>;
   onDeleteTask: (id: string) => Promise<void>;
   onOpenPage: (pageId: string) => void;
+  onRegisterActions?: (actions: PageEditorActions | null) => void;
 }
 
-type SlashAction = BlockType | 'link_embed' | 'date_stamp';
+type SlashAction =
+  | BlockType
+  | 'link_embed'
+  | 'date_stamp'
+  | 'template_picker'
+  | 'emoji_picker'
+  | 'vector_picker';
 
 const SLASH_ITEMS: Array<{
   type: SlashAction;
@@ -132,10 +162,31 @@ const SLASH_ITEMS: Array<{
   { type: 'bookmark', group: 'Layout & Media', label: 'Web Bookmark', desc: 'Compact link preview card', cmd: '/bookmark', keywords: 'bookmark web url card preview', icon: <Globe className="w-4 h-4" /> },
 
   // Advanced Notion blocks
+  { type: 'html', group: 'Advanced', label: 'HTML Widget', desc: 'Sandboxed live HTML, CSS & JS block', cmd: '/html', keywords: 'html css js widget embed code iframe', icon: <FileCode2 className="w-4 h-4 text-[var(--accent)]" /> },
+  { type: 'form', group: 'Advanced', label: 'Form', desc: 'Interactive form saving responses + CSV export', cmd: '/form', keywords: 'form survey feedback intake responses csv', icon: <ClipboardList className="w-4 h-4 text-[var(--accent)]" /> },
+  { type: 'template_picker', group: 'Advanced', label: 'Templates', desc: 'Table, Form, Page & HTML widget templates', cmd: '/template', keywords: 'template templates table form page preset starter', icon: <LayoutTemplate className="w-4 h-4 text-[var(--accent)]" /> },
+  { type: 'emoji_picker', group: 'Advanced', label: 'Emoji', desc: 'Insert an emoji inline', cmd: '/emoji', keywords: 'emoji icon face reaction', icon: <Smile className="w-4 h-4" /> },
+  { type: 'vector_picker', group: 'Advanced', label: 'Inline Vector', desc: 'Insert a crisp vector icon inside text', cmd: '/vector', keywords: 'vector icon svg badge inline', icon: <Sparkles className="w-4 h-4 text-[var(--accent)]" /> },
   { type: 'toc', group: 'Advanced', label: 'Table of Contents', desc: 'Auto outline of page headings', cmd: '/toc', keywords: 'toc contents outline index headings', icon: <ListTree className="w-4 h-4" /> },
   { type: 'subpage', group: 'Advanced', label: 'Sub-page', desc: 'Create a nested page inside', cmd: '/page', keywords: 'page subpage child nested', icon: <FilePlus2 className="w-4 h-4" /> },
   { type: 'date_stamp', group: 'Advanced', label: 'Today’s Date', desc: 'Insert formatted date pill', cmd: '/date', keywords: 'date today calendar time', icon: <Calendar className="w-4 h-4" /> },
   { type: 'board_ref', group: 'Advanced', label: 'Planner Board', desc: 'Embed your live Kanban board', cmd: '/board', keywords: 'board kanban planner tasks database', icon: <KanbanSquare className="w-4 h-4 text-[var(--accent)]" /> },
+];
+
+const BLOCK_BG_COLORS: Array<{
+  id: BlockBgColor;
+  label: string;
+  bg: string;
+  swatch: string;
+}> = [
+  { id: 'none', label: 'None', bg: 'transparent', swatch: 'transparent' },
+  { id: 'amber', label: 'Amber', bg: 'rgba(232, 168, 75, 0.12)', swatch: '#E8A84B' },
+  { id: 'sky', label: 'Sky', bg: 'rgba(96, 165, 250, 0.12)', swatch: '#60A5FA' },
+  { id: 'emerald', label: 'Emerald', bg: 'rgba(76, 195, 138, 0.12)', swatch: '#4CC38A' },
+  { id: 'rose', label: 'Rose', bg: 'rgba(244, 114, 182, 0.12)', swatch: '#F472B6' },
+  { id: 'violet', label: 'Violet', bg: 'rgba(167, 139, 250, 0.13)', swatch: '#A78BFA' },
+  { id: 'slate', label: 'Slate', bg: 'rgba(148, 163, 184, 0.13)', swatch: '#94A3B8' },
+  { id: 'lime', label: 'Lime', bg: 'rgba(163, 230, 53, 0.12)', swatch: '#A3E635' },
 ];
 
 const TURN_INTO_TYPES: Array<{ type: BlockType; label: string }> = [
@@ -185,6 +236,7 @@ export function PageEditorView({
   onUpdateTask,
   onDeleteTask,
   onOpenPage,
+  onRegisterActions,
 }: PageEditorViewProps) {
   const [title, setTitle] = useState(page.title);
   const [blocks, setBlocks] = useState<PageBlock[]>(page.blocks || []);
@@ -206,14 +258,24 @@ export function PageEditorView({
     nodes: [],
     edges: [],
     strokes: [],
-    showDotGrid: false,
+    showDotGrid: true,
   });
+  const [comments, setComments] = useState<PageComment[]>([]);
+  const [commentsOpen, setCommentsOpen] = useState(false);
+  const [activeCommentBlockId, setActiveCommentBlockId] = useState<string | null>(null);
+  const [templateModal, setTemplateModal] = useState<{ open: boolean; targetBlockId: string | null }>({
+    open: false,
+    targetBlockId: null,
+  });
+  const [templateTab, setTemplateTab] = useState<'all' | 'table' | 'form' | 'page' | 'html'>('all');
+  const [pickerBlockId, setPickerBlockId] = useState<string | null>(null);
 
   const saveTimer = useRef<number | null>(null);
   const canvasSaveTimer = useRef<number | null>(null);
   const blocksRef = useRef<PageBlock[]>(blocks);
   blocksRef.current = blocks;
   const blockEls = useRef<Record<string, HTMLDivElement | null>>({});
+  const canvasWrapperRef = useRef<HTMLDivElement | null>(null);
   const mediaById = useMemo(() => new Map(media.map((m) => [m.id, m])), [media]);
 
   useEffect(() => {
@@ -240,13 +302,30 @@ export function PageEditorView({
             nodes: cd.nodes || [],
             edges: cd.edges || [],
             strokes: cd.strokes || [],
-            showDotGrid: Boolean(cd.showDotGrid),
+            showDotGrid: cd.showDotGrid !== false,
           });
         }
       })
       .catch(() => {
-        if (!cancelled) setCanvasData({ nodes: [], edges: [], strokes: [], showDotGrid: false });
+        if (!cancelled) setCanvasData({ nodes: [], edges: [], strokes: [], showDotGrid: true });
       });
+    return () => {
+      cancelled = true;
+    };
+  }, [page.id]);
+
+  // Load page notes & comments when switching pages
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .listComments(page.id)
+      .then((rows) => {
+        if (!cancelled) setComments(rows || []);
+      })
+      .catch(() => {
+        if (!cancelled) setComments([]);
+      });
+    setActiveCommentBlockId(null);
     return () => {
       cancelled = true;
     };
@@ -530,6 +609,53 @@ export function PageEditorView({
       return;
     }
 
+    if (action === 'html') {
+      updateBlock(
+        blockId,
+        {
+          type: 'html',
+          content: `<div style="padding:18px;border-radius:12px;background:rgba(232,168,75,0.12);border:1px solid rgba(232,168,75,0.35);font-family:Inter,sans-serif;color:#ececef">\n  <h3 style="margin:0 0 6px;color:#e8a84b">Hello from HTML</h3>\n  <p style="margin:0;font-size:13px;opacity:.85">Edit HTML, CSS, or JavaScript inline.</p>\n</div>`,
+          props: { htmlMode: 'split', htmlHeight: 'medium' },
+        },
+        true
+      );
+      return;
+    }
+
+    if (action === 'form') {
+      updateBlock(
+        blockId,
+        {
+          type: 'form',
+          content: '',
+          props: {
+            formTitle: 'Quick Form',
+            formDescription: 'Submissions save locally inside this page.',
+            formFields: [
+              { id: 'name', label: 'Name', type: 'text', placeholder: 'Your name', required: true },
+              { id: 'email', label: 'Email', type: 'email', placeholder: 'you@example.com' },
+              { id: 'notes', label: 'Message', type: 'textarea', placeholder: 'Write here…' },
+            ],
+            formSubmissions: [],
+          },
+        },
+        true
+      );
+      return;
+    }
+
+    if (action === 'template_picker') {
+      updateBlock(blockId, { content: '' }, false);
+      setTemplateModal({ open: true, targetBlockId: blockId });
+      return;
+    }
+
+    if (action === 'emoji_picker' || action === 'vector_picker') {
+      updateBlock(blockId, { content: '' }, false);
+      setPickerBlockId(blockId);
+      return;
+    }
+
     updateBlock(
       blockId,
       {
@@ -734,7 +860,124 @@ export function PageEditorView({
 
   const widthClass = page.fullWidth ? 'max-w-[1260px]' : 'max-w-[840px]';
 
-  const handleExportPdf = () => {
+  const insertTemplateAt = useCallback(
+    (tpl: BlockTemplate, replaceBlockId: string | null) => {
+      const built = tpl.buildBlocks(page.id);
+      const current = blocksRef.current;
+      let next: PageBlock[];
+      if (replaceBlockId) {
+        const idx = current.findIndex((b) => b.id === replaceBlockId);
+        if (idx >= 0) {
+          next = [...current.slice(0, idx), ...built, ...current.slice(idx + 1)];
+        } else {
+          next = [...current, ...built];
+        }
+      } else {
+        next = [...current, ...built];
+      }
+      commitBlocks(next, true);
+      setTemplateModal({ open: false, targetBlockId: null });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [page.id]
+  );
+
+  // Scoped collapsible heading hierarchy (programming scope: h1 > h2 > h3)
+  const headingScope = useMemo(() => {
+    const hiddenBlockIds = new Set<string>();
+    const hiddenHeadingIds = new Set<string>();
+    const scopeDepth: Record<string, number> = {};
+    const scopeChildCount: Record<string, number> = {};
+    const stack: Array<{ id: string; level: number; linked: boolean; collapsed: boolean }> = [];
+
+    const levelOf = (t: BlockType) => (t === 'h1' ? 1 : t === 'h2' ? 2 : t === 'h3' ? 3 : 0);
+
+    for (const b of blocks) {
+      const lvl = levelOf(b.type);
+      if (lvl > 0) {
+        while (stack.length > 0 && stack[stack.length - 1].level >= lvl) {
+          stack.pop();
+        }
+        const linkedParents = stack.filter((s) => s.linked);
+        const hidden = linkedParents.some((s) => s.collapsed);
+        if (hidden) {
+          hiddenBlockIds.add(b.id);
+          hiddenHeadingIds.add(b.id);
+        }
+        for (const p of linkedParents) {
+          scopeChildCount[p.id] = (scopeChildCount[p.id] || 0) + 1;
+        }
+        scopeDepth[b.id] = linkedParents.length;
+        stack.push({
+          id: b.id,
+          level: lvl,
+          linked: Boolean(b.props.linked),
+          collapsed: Boolean(b.props.linked && b.props.collapsed),
+        });
+      } else {
+        const linkedParents = stack.filter((s) => s.linked);
+        const hidden = linkedParents.some((s) => s.collapsed);
+        if (hidden) {
+          hiddenBlockIds.add(b.id);
+        }
+        for (const p of linkedParents) {
+          scopeChildCount[p.id] = (scopeChildCount[p.id] || 0) + 1;
+        }
+        scopeDepth[b.id] = linkedParents.length;
+      }
+    }
+
+    const nodeCountByHeading: Record<string, number> = {};
+    for (const n of canvasData.nodes) {
+      if (n.linkedHeadingId) {
+        nodeCountByHeading[n.linkedHeadingId] = (nodeCountByHeading[n.linkedHeadingId] || 0) + 1;
+      }
+    }
+
+    return { hiddenBlockIds, hiddenHeadingIds, scopeDepth, scopeChildCount, nodeCountByHeading };
+  }, [blocks, canvasData.nodes]);
+
+  const resolveHeadingIdForY = useCallback(
+    (y: number, overrideLinked?: Record<string, boolean>): string | null => {
+      const wrap = canvasWrapperRef.current;
+      if (!wrap) return null;
+      const wrapRect = wrap.getBoundingClientRect();
+      let bestId: string | null = null;
+      let bestTop = -Infinity;
+      for (const b of blocksRef.current) {
+        if (b.type !== 'h1' && b.type !== 'h2' && b.type !== 'h3') continue;
+        const isLinked =
+          overrideLinked && b.id in overrideLinked ? overrideLinked[b.id] : Boolean(b.props.linked);
+        if (!isLinked) continue;
+        const el = blockEls.current[b.id];
+        if (!el) continue;
+        const relTop = el.getBoundingClientRect().top - wrapRect.top;
+        if (relTop <= y + 8 && relTop > bestTop) {
+          bestTop = relTop;
+          bestId = b.id;
+        }
+      }
+      return bestId;
+    },
+    []
+  );
+
+  const openCommentCountByBlock = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const c of comments) {
+      if (!c.resolved && c.blockId) {
+        map[c.blockId] = (map[c.blockId] || 0) + 1;
+      }
+    }
+    return map;
+  }, [comments]);
+
+  const totalOpenComments = useMemo(
+    () => comments.filter((c) => !c.resolved).length,
+    [comments]
+  );
+
+  const handleExportPdf = useCallback(() => {
     setPageMenuOpen(false);
     const prevTitle = document.title;
     const prevFree = freeWrite;
@@ -747,7 +990,52 @@ export function PageEditorView({
         if (prevFree) setFreeWrite(true);
       }, 400);
     }, 120);
-  };
+  }, [freeWrite, title]);
+
+  const handleExportMd = useCallback(() => {
+    setPageMenuOpen(false);
+    downloadMarkdown(title || 'page', pageToMarkdown({ ...page, title }, blocksRef.current, mediaById));
+  }, [page, title, mediaById]);
+
+  useEffect(() => {
+    if (!onRegisterActions) return;
+    onRegisterActions({
+      insertBlock: (type) => {
+        const last = blocksRef.current[blocksRef.current.length - 1];
+        const b = insertBlockAfter(last?.id || null, type, {
+          props:
+            type === 'html'
+              ? { htmlMode: 'split', htmlHeight: 'medium' }
+              : type === 'form'
+              ? {
+                  formTitle: 'Quick Form',
+                  formFields: [
+                    { id: 'name', label: 'Name', type: 'text', required: true },
+                    { id: 'notes', label: 'Notes', type: 'textarea' },
+                  ],
+                  formSubmissions: [],
+                }
+              : type === 'table'
+              ? { hasHeader: true, rows: [['Column 1', 'Column 2', 'Column 3'], ['', '', '']] }
+              : type === 'columns'
+              ? { cols: [{ title: 'Column 1', text: '' }, { title: 'Column 2', text: '' }] }
+              : {},
+        });
+        if (type === 'html') {
+          updateBlock(b.id, {
+            content: `<div style="padding:16px;border-radius:12px;background:rgba(232,168,75,0.12);color:#ececef;font-family:Inter,sans-serif">Hello HTML!</div>`,
+          });
+        }
+      },
+      insertTemplate: (tpl) => insertTemplateAt(tpl, null),
+      toggleFreeWrite: () => setFreeWrite((v) => !v),
+      toggleComments: () => setCommentsOpen((v) => !v),
+      exportPdf: handleExportPdf,
+      exportMd: handleExportMd,
+    });
+    return () => onRegisterActions(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onRegisterActions, insertTemplateAt, handleExportPdf, handleExportMd]);
 
   let numCounter = 0;
 
@@ -775,29 +1063,34 @@ export function PageEditorView({
           </span>
 
           {/* Free Write toggle beside page name */}
-          <button
-            type="button"
-            onClick={() => setFreeWrite((v) => !v)}
-            aria-pressed={freeWrite}
-            title={
+          <HoverHint
+            title="Free Write Canvas"
+            desc={
               freeWrite
-                ? 'Exit Free Write and return to normal Notion editing (items stay where placed)'
-                : 'Enable Free Write dot-grid canvas to freely write, paste images, icons, shapes & draw.io arrows'
+                ? 'Return to Notion doc editing. Drawings, shapes & notes stay anchored.'
+                : 'Open draw.io dot-grid canvas for vectors, bendable arrows, images & freehand pen.'
             }
-            className={`ml-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-medium border cursor-pointer shrink-0 ${
-              freeWrite
-                ? 'bg-[var(--accent)] text-[var(--accent-ink)] border-transparent shadow-sm'
-                : 'bg-[var(--bg-surface)] text-[var(--ink-secondary)] border-[var(--border-subtle)] hover:border-[var(--border-strong)] hover:text-[var(--ink)]'
-            }`}
+            side="bottom"
           >
-            <PenLine className="w-3 h-3" />
-            <span>Free Write</span>
-            <span
-              className={`w-1.5 h-1.5 rounded-full ${
-                freeWrite ? 'bg-[var(--accent-ink)]' : 'bg-[var(--ink-muted)] opacity-55'
+            <button
+              type="button"
+              onClick={() => setFreeWrite((v) => !v)}
+              aria-pressed={freeWrite}
+              className={`ml-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-medium border cursor-pointer shrink-0 ${
+                freeWrite
+                  ? 'bg-[var(--accent)] text-[var(--accent-ink)] border-transparent shadow-sm'
+                  : 'bg-[var(--bg-surface)] text-[var(--ink-secondary)] border-[var(--border-subtle)] hover:border-[var(--border-strong)] hover:text-[var(--ink)]'
               }`}
-            />
-          </button>
+            >
+              <PenLine className="w-3 h-3" />
+              <span>Free Write</span>
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  freeWrite ? 'bg-[var(--accent-ink)]' : 'bg-[var(--ink-muted)] opacity-55'
+                }`}
+              />
+            </button>
+          </HoverHint>
 
           <span className="text-[11px] font-mono-ui text-[var(--ink-muted)] ml-1.5 hidden sm:inline">
             {saveState === 'saving' ? 'Saving…' : 'Saved'}
@@ -816,16 +1109,44 @@ export function PageEditorView({
             </button>
           ) : null}
 
-          <button
-            type="button"
-            onClick={() => onUpdatePage(page.id, { isFavorite: !page.isFavorite })}
-            className="p-1.5 rounded-lg btn-ghost cursor-pointer"
-            title={page.isFavorite ? 'Remove favorite' : 'Favorite page'}
-          >
-            <Star
-              className={`w-3.5 h-3.5 ${page.isFavorite ? 'fill-[var(--accent)] text-[var(--accent)]' : ''}`}
-            />
-          </button>
+          <HoverHint title="Notes & Comments" desc="Open side pane for page notes & block comment threads" side="bottom">
+            <button
+              type="button"
+              onClick={() => setCommentsOpen((v) => !v)}
+              className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-[12px] cursor-pointer ${
+                commentsOpen
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                  : 'btn-ghost'
+              }`}
+            >
+              <MessageSquare className="w-3.5 h-3.5" />
+              {totalOpenComments > 0 ? (
+                <span className="text-[10.5px] font-mono-ui tabular-nums">{totalOpenComments}</span>
+              ) : null}
+            </button>
+          </HoverHint>
+
+          <HoverHint title="Templates" desc="Browse Table, Form, Page & HTML templates" side="bottom">
+            <button
+              type="button"
+              onClick={() => setTemplateModal({ open: true, targetBlockId: null })}
+              className="p-1.5 rounded-lg btn-ghost cursor-pointer"
+            >
+              <LayoutTemplate className="w-3.5 h-3.5" />
+            </button>
+          </HoverHint>
+
+          <HoverHint title="Favorite" desc="Pin this page to the top of your sidebar" side="bottom">
+            <button
+              type="button"
+              onClick={() => onUpdatePage(page.id, { isFavorite: !page.isFavorite })}
+              className="p-1.5 rounded-lg btn-ghost cursor-pointer"
+            >
+              <Star
+                className={`w-3.5 h-3.5 ${page.isFavorite ? 'fill-[var(--accent)] text-[var(--accent)]' : ''}`}
+              />
+            </button>
+          </HoverHint>
 
           <button
             type="button"
@@ -916,12 +1237,13 @@ export function PageEditorView({
         </div>
       </div>
 
-      {/* Full-canvas relative wrapper: dot grid + Notion page + persistent Free Write overlay */}
+      {/* Full-canvas relative wrapper: dot grid ON by default + Notion page + persistent Free Write overlay */}
       <div
+        ref={canvasWrapperRef}
         className={`relative min-h-[calc(100vh-48px)] ${
           freeWrite
             ? 'canvas-dot-grid'
-            : canvasData.showDotGrid
+            : canvasData.showDotGrid !== false
             ? 'canvas-dot-grid-subtle'
             : ''
         }`}
@@ -1026,6 +1348,19 @@ export function PageEditorView({
             if (block.type === 'numbered') numCounter += 1;
             else numCounter = 0;
 
+            if (headingScope.hiddenBlockIds.has(block.id)) {
+              return null;
+            }
+
+            const isHeading = block.type === 'h1' || block.type === 'h2' || block.type === 'h3';
+            const isLinkedHeading = isHeading && Boolean(block.props.linked);
+            const isCollapsedHeading = isLinkedHeading && Boolean(block.props.collapsed);
+            const scopeDepth = headingScope.scopeDepth[block.id] || 0;
+            const childCount = headingScope.scopeChildCount[block.id] || 0;
+            const canvasChildCount = headingScope.nodeCountByHeading[block.id] || 0;
+            const blockCommentCount = openCommentCountByBlock[block.id] || 0;
+            const bgMeta = BLOCK_BG_COLORS.find((c) => c.id === block.props.bgColor);
+
             const isSlashOpen = slashBlockId === block.id;
             const isMenuOpen = actionMenuBlockId === block.id;
             const isDropTarget = dropIdx === idx && draggingIdx !== idx;
@@ -1051,7 +1386,13 @@ export function PageEditorView({
                   e.preventDefault();
                   handleDropReorder(idx);
                 }}
+                style={{
+                  backgroundColor: bgMeta && bgMeta.id !== 'none' ? bgMeta.bg : undefined,
+                  marginLeft: scopeDepth > 0 ? `${Math.min(scopeDepth, 3) * 14}px` : undefined,
+                }}
                 className={`group relative flex items-start gap-1.5 -ml-10 pl-10 rounded-lg transition-all ${
+                  scopeDepth > 0 ? 'border-l border-[var(--accent)]/30' : ''
+                } ${bgMeta && bgMeta.id !== 'none' ? 'pr-2 py-1' : ''} ${
                   isDropTarget ? 'border-t-2 border-[var(--accent)] pt-1' : ''
                 }`}
               >
@@ -1132,6 +1473,34 @@ export function PageEditorView({
                         ))}
                       </div>
                     ) : null}
+
+                    {/* Background color swatch for any block */}
+                    <div className="px-2 py-1.5 border-t border-[var(--border-subtle)]">
+                      <div className="text-[10px] uppercase tracking-wider font-semibold text-[var(--ink-muted)] mb-1">
+                        Block Background
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1">
+                        {BLOCK_BG_COLORS.map((c) => (
+                          <button
+                            key={c.id}
+                            type="button"
+                            title={c.label}
+                            onClick={() => {
+                              updateBlock(block.id, { props: { ...block.props, bgColor: c.id } }, true);
+                              setActionMenuBlockId(null);
+                            }}
+                            className={`w-4.5 h-4.5 rounded-md cursor-pointer border ${
+                              (block.props.bgColor || 'none') === c.id
+                                ? 'ring-2 ring-[var(--accent)] border-transparent'
+                                : 'border-[var(--border-strong)]'
+                            }`}
+                            style={{
+                              backgroundColor: c.id === 'none' ? 'var(--bg-input)' : c.swatch,
+                            }}
+                          />
+                        ))}
+                      </div>
+                    </div>
 
                     <div className="border-t border-[var(--border-subtle)] pt-1 flex flex-col gap-0.5">
                       <button
@@ -1214,18 +1583,50 @@ export function PageEditorView({
                       onJumpToBlock={jumpToBlock}
                       onRemove={() => removeBlock(block.id)}
                     />
+                  ) : block.type === 'html' ? (
+                    <HtmlBlockView
+                      block={block}
+                      onUpdate={(patch) => updateBlock(block.id, patch)}
+                      onRemove={() => removeBlock(block.id)}
+                    />
+                  ) : block.type === 'form' ? (
+                    <FormBlockView
+                      block={block}
+                      onUpdate={(patch) => updateBlock(block.id, patch)}
+                      onRemove={() => removeBlock(block.id)}
+                    />
                   ) : block.type === 'bookmark' ? (
-                    <BookmarkBlockView
-                      block={block}
-                      onUpdate={(patch) => updateBlock(block.id, patch)}
-                      onRemove={() => removeBlock(block.id)}
-                    />
+                    <CollapsibleAssetShell
+                      label={block.props.bookmark?.title || block.props.bookmark?.url || 'Web bookmark'}
+                      kind="Bookmark"
+                      collapsed={Boolean(block.props.collapsed)}
+                      hasContent={Boolean(block.props.bookmark?.url)}
+                      onToggle={() =>
+                        updateBlock(block.id, { props: { ...block.props, collapsed: !block.props.collapsed } })
+                      }
+                    >
+                      <BookmarkBlockView
+                        block={block}
+                        onUpdate={(patch) => updateBlock(block.id, patch)}
+                        onRemove={() => removeBlock(block.id)}
+                      />
+                    </CollapsibleAssetShell>
                   ) : block.type === 'image' ? (
-                    <ImageBlockView
-                      block={block}
-                      onUpdate={(patch) => updateBlock(block.id, patch)}
-                      onRemove={() => removeBlock(block.id)}
-                    />
+                    <CollapsibleAssetShell
+                      label={block.content || block.props.imageUrl?.split('/').pop() || 'Uploaded image'}
+                      kind="Image"
+                      collapsed={Boolean(block.props.collapsed)}
+                      hasContent={Boolean(block.props.imageUrl)}
+                      onToggle={() =>
+                        updateBlock(block.id, { props: { ...block.props, collapsed: !block.props.collapsed } })
+                      }
+                    >
+                      <ImageBlockView
+                        block={block}
+                        onUpdate={(patch) => updateBlock(block.id, patch)}
+                        onRemove={() => removeBlock(block.id)}
+                      />
+                    </CollapsibleAssetShell>
                   ) : block.type === 'subpage' ? (
                     <SubpageBlockView
                       block={block}
@@ -1235,16 +1636,31 @@ export function PageEditorView({
                     />
                   ) : block.type === 'embed' ? (
                     block.props.mediaId ? (
-                      <EmbedBlockRenderer
-                        block={block}
-                        mediaItem={mediaById.get(block.props.mediaId)}
-                        settings={settings}
-                        onUpdateBlock={(patch) => updateBlock(block.id, patch)}
-                        onRemove={() => removeBlock(block.id)}
-                        onOpenTheatre={onOpenTheatre}
-                        onRefreshMedia={onRefreshMedia}
-                        onUpdateMedia={onUpdateMedia}
-                      />
+                      <CollapsibleAssetShell
+                        label={
+                          mediaById.get(block.props.mediaId)?.title ||
+                          mediaById.get(block.props.mediaId)?.authorHandle ||
+                          mediaById.get(block.props.mediaId)?.url ||
+                          'Embedded post'
+                        }
+                        kind={mediaById.get(block.props.mediaId)?.platform?.toUpperCase() || 'Post'}
+                        collapsed={Boolean(block.props.collapsed)}
+                        hasContent
+                        onToggle={() =>
+                          updateBlock(block.id, { props: { ...block.props, collapsed: !block.props.collapsed } })
+                        }
+                      >
+                        <EmbedBlockRenderer
+                          block={block}
+                          mediaItem={mediaById.get(block.props.mediaId)}
+                          settings={settings}
+                          onUpdateBlock={(patch) => updateBlock(block.id, patch)}
+                          onRemove={() => removeBlock(block.id)}
+                          onOpenTheatre={onOpenTheatre}
+                          onRefreshMedia={onRefreshMedia}
+                          onUpdateMedia={onUpdateMedia}
+                        />
+                      </CollapsibleAssetShell>
                     ) : (
                       <InlineLinkPrompt
                         onSubmit={async (rawUrl) => {
@@ -1416,35 +1832,138 @@ export function PageEditorView({
                         onKeyDown={(e) => handleBlockKeyDown(e, block, idx)}
                       />
                     </div>
+                  ) : isHeading ? (
+                    <div className="flex items-start gap-2 w-full">
+                      {isLinkedHeading ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateBlock(block.id, { props: { ...block.props, collapsed: !isCollapsedHeading } })
+                          }
+                          title={isCollapsedHeading ? 'Expand heading scope' : 'Collapse heading scope'}
+                          className={`shrink-0 p-0.5 rounded hover:bg-[var(--bg-hover)] text-[var(--accent)] cursor-pointer ${
+                            block.type === 'h1' ? 'mt-4.5' : block.type === 'h2' ? 'mt-4' : 'mt-2.5'
+                          }`}
+                        >
+                          {isCollapsedHeading ? (
+                            <ChevronRight className="w-4 h-4" />
+                          ) : (
+                            <ChevronDown className="w-4 h-4" />
+                          )}
+                        </button>
+                      ) : null}
+
+                      <div className="flex-1 min-w-0">
+                        <RichEditableText
+                          value={block.content}
+                          autoFocus={focusBlockId === block.id}
+                          placeholder={
+                            block.type === 'h1'
+                              ? 'Heading 1'
+                              : block.type === 'h2'
+                              ? 'Heading 2'
+                              : 'Heading 3'
+                          }
+                          className={
+                            block.type === 'h1'
+                              ? 'text-[28px] font-bold tracking-tight pt-3 pb-1 text-[var(--ink)]'
+                              : block.type === 'h2'
+                              ? 'text-[22px] font-semibold tracking-tight pt-3 pb-0.5 text-[var(--ink)]'
+                              : 'text-[17px] font-semibold pt-2 text-[var(--ink)]'
+                          }
+                          onChange={(v) => handleBlockChange(block, v)}
+                          onKeyDown={(e) => handleBlockKeyDown(e, block, idx)}
+                          onPasteUrl={pasteHandler}
+                        />
+                      </div>
+
+                      {isCollapsedHeading && (childCount > 0 || canvasChildCount > 0) ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateBlock(block.id, { props: { ...block.props, collapsed: false } })
+                          }
+                          className={`print-hide shrink-0 px-2 py-0.5 rounded-full text-[10.5px] font-mono-ui bg-[var(--accent-soft)] text-[var(--accent)] cursor-pointer ${
+                            block.type === 'h1' ? 'mt-4.5' : block.type === 'h2' ? 'mt-4' : 'mt-2.5'
+                          }`}
+                        >
+                          {childCount} {childCount === 1 ? 'block' : 'blocks'}
+                          {canvasChildCount > 0 ? ` · ${canvasChildCount} draw` : ''}
+                        </button>
+                      ) : null}
+
+                      <HoverHint
+                        title="Linked Heading Scope"
+                        desc="When checked, all nested headings, blocks & Free Write drawings below belong to this heading like a folder scope."
+                        side="bottom"
+                      >
+                        <label
+                          className={`print-hide shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10.5px] cursor-pointer transition-opacity select-none ${
+                            block.type === 'h1' ? 'mt-4.5' : block.type === 'h2' ? 'mt-4' : 'mt-2.5'
+                          } ${
+                            isLinkedHeading
+                              ? 'opacity-100 border-[var(--accent)]/45 bg-[var(--accent-soft)] text-[var(--accent)]'
+                              : 'opacity-0 group-hover:opacity-90 border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isLinkedHeading}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              updateBlock(block.id, {
+                                props: {
+                                  ...block.props,
+                                  linked: checked,
+                                  collapsed: checked ? Boolean(block.props.collapsed) : false,
+                                },
+                              });
+                              // Immediately re-scope existing Free Write nodes so items underneath belong to this heading
+                              if (canvasData.nodes.length > 0) {
+                                const override = { [block.id]: checked };
+                                const nextNodes = canvasData.nodes.map((n) => ({
+                                  ...n,
+                                  linkedHeadingId: resolveHeadingIdForY(n.y, override),
+                                }));
+                                const changed = nextNodes.some(
+                                  (n, i) => n.linkedHeadingId !== canvasData.nodes[i].linkedHeadingId
+                                );
+                                if (changed) {
+                                  handleCanvasChange({ ...canvasData, nodes: nextNodes });
+                                }
+                              }
+                            }}
+                            className="w-3 h-3 accent-[var(--accent)] cursor-pointer"
+                          />
+                          <span>Linked</span>
+                        </label>
+                      </HoverHint>
+                    </div>
                   ) : (
                     <RichEditableText
                       value={block.content}
                       autoFocus={focusBlockId === block.id}
-                      placeholder={
-                        block.type === 'h1'
-                          ? 'Heading 1'
-                          : block.type === 'h2'
-                          ? 'Heading 2'
-                          : block.type === 'h3'
-                          ? 'Heading 3'
-                          : idx === blocks.length - 1
-                          ? "Type '/' for commands…"
-                          : ''
-                      }
-                      className={
-                        block.type === 'h1'
-                          ? 'text-[28px] font-bold tracking-tight pt-3 pb-1 text-[var(--ink)]'
-                          : block.type === 'h2'
-                          ? 'text-[22px] font-semibold tracking-tight pt-3 pb-0.5 text-[var(--ink)]'
-                          : block.type === 'h3'
-                          ? 'text-[17px] font-semibold pt-2 text-[var(--ink)]'
-                          : 'text-[15px] leading-relaxed py-0.5 text-[var(--ink)]'
-                      }
+                      placeholder={idx === blocks.length - 1 ? "Type '/' for commands…" : ''}
+                      className="text-[15px] leading-relaxed py-0.5 text-[var(--ink)]"
                       onChange={(v) => handleBlockChange(block, v)}
                       onKeyDown={(e) => handleBlockKeyDown(e, block, idx)}
                       onPasteUrl={pasteHandler}
                     />
                   )}
+
+                  {/* Per-block Emoji / Vector Picker triggered via /emoji or /vector */}
+                  {pickerBlockId === block.id ? (
+                    <div className="mt-1 relative z-40">
+                      <EmojiVectorPicker
+                        onPick={(token) => {
+                          updateBlock(block.id, { content: `${block.content}${token} ` });
+                          setPickerBlockId(null);
+                          setFocusBlockId(block.id);
+                        }}
+                        onClose={() => setPickerBlockId(null)}
+                      />
+                    </div>
+                  ) : null}
 
                   {/* Grouped Slash Command Menu */}
                   {isSlashOpen && filteredSlash.length > 0 ? (
@@ -1490,6 +2009,23 @@ export function PageEditorView({
                     </div>
                   ) : null}
                 </div>
+                {/* Subtle hover comment trigger on right side of block */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveCommentBlockId(block.id);
+                    setCommentsOpen(true);
+                  }}
+                  title="Add or view notes/comments on this block"
+                  className={`print-hide shrink-0 mt-1 p-1 rounded-md inline-flex items-center gap-0.5 text-[10.5px] cursor-pointer transition-opacity ${
+                    blockCommentCount > 0
+                      ? 'opacity-100 text-[var(--accent)] bg-[var(--accent-soft)]'
+                      : 'opacity-0 group-hover:opacity-80 text-[var(--ink-muted)] hover:text-[var(--ink)] hover:bg-[var(--bg-hover)]'
+                  }`}
+                >
+                  <MessageSquare className="w-3 h-3" />
+                  {blockCommentCount > 0 ? <span className="font-mono-ui">{blockCommentCount}</span> : null}
+                </button>
               </div>
             );
           })}
@@ -1516,8 +2052,93 @@ export function PageEditorView({
           data={canvasData}
           onChange={handleCanvasChange}
           onExit={() => setFreeWrite(false)}
+          hiddenHeadingIds={headingScope.hiddenHeadingIds}
+          resolveHeadingId={resolveHeadingIdForY}
         />
       </div>
+
+      {/* Template Picker Modal (/template) */}
+      {templateModal.open ? (
+        <div
+          className="print-hide fixed inset-0 z-[70] bg-black/55 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setTemplateModal({ open: false, targetBlockId: null })}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-[680px] max-h-[82vh] rounded-2xl surface-elevated flex flex-col overflow-hidden animate-in"
+          >
+            <div className="px-5 py-3.5 border-b border-[var(--border-subtle)] flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <LayoutTemplate className="w-4 h-4 text-[var(--accent)]" />
+                <span className="text-[14.5px] font-semibold text-[var(--ink)]">Templates Library</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTemplateModal({ open: false, targetBlockId: null })}
+                className="p-1 rounded-lg btn-ghost cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="px-5 py-2.5 border-b border-[var(--border-subtle)] flex items-center gap-1.5">
+              {(['all', 'table', 'form', 'page', 'html'] as const).map((tab) => (
+                <button
+                  key={tab}
+                  type="button"
+                  onClick={() => setTemplateTab(tab)}
+                  className={`px-2.5 py-1 rounded-lg text-[12px] capitalize cursor-pointer ${
+                    templateTab === tab
+                      ? 'bg-[var(--bg-active)] text-[var(--ink)] font-medium'
+                      : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  {tab}
+                </button>
+              ))}
+            </div>
+            <div className="p-4 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {TEMPLATES.filter((t) => templateTab === 'all' || t.category === templateTab).map((tpl) => (
+                <button
+                  key={tpl.id}
+                  type="button"
+                  onClick={() => insertTemplateAt(tpl, templateModal.targetBlockId)}
+                  className="p-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--accent)]/60 hover:bg-[var(--bg-hover)] text-left flex items-start gap-3 cursor-pointer transition-colors"
+                >
+                  <span className="text-[20px] shrink-0 leading-none mt-0.5">{tpl.icon}</span>
+                  <div className="min-w-0">
+                    <div className="text-[13px] font-semibold text-[var(--ink)] truncate">{tpl.name}</div>
+                    <div className="text-[11.5px] text-[var(--ink-muted)] mt-0.5 line-clamp-2">{tpl.desc}</div>
+                    <div className="text-[10px] font-mono-ui uppercase text-[var(--accent)] mt-1">{tpl.category}</div>
+                  </div>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Comments / Notes Side Pane */}
+      <CommentsPane
+        open={commentsOpen}
+        comments={comments}
+        blocks={blocks}
+        activeBlockId={activeCommentBlockId}
+        onClearActiveBlock={() => setActiveCommentBlockId(null)}
+        onJumpToBlock={jumpToBlock}
+        onClose={() => setCommentsOpen(false)}
+        onCreate={async ({ blockId, content }) => {
+          const created = await api.createComment(page.id, { blockId, content });
+          setComments((prev) => [...prev, created]);
+        }}
+        onUpdate={async (commentId, patch) => {
+          const updated = await api.updateComment(commentId, patch);
+          setComments((prev) => prev.map((c) => (c.id === commentId ? updated : c)));
+        }}
+        onDelete={async (commentId) => {
+          await api.deleteComment(commentId);
+          setComments((prev) => prev.filter((c) => c.id !== commentId));
+        }}
+      />
     </div>
   );
 }
@@ -1694,6 +2315,55 @@ function EmbedBlockRenderer({
   );
 }
 
+function CollapsibleAssetShell({
+  label,
+  kind,
+  collapsed,
+  hasContent,
+  onToggle,
+  children,
+}: {
+  label: string;
+  kind: string;
+  collapsed: boolean;
+  hasContent: boolean;
+  onToggle: () => void;
+  children: React.ReactNode;
+}) {
+  if (!hasContent) return <>{children}</>;
+
+  if (collapsed) {
+    return (
+      <button
+        type="button"
+        onClick={onToggle}
+        className="my-1.5 w-full max-w-[700px] px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--accent)]/50 flex items-center gap-2 text-left cursor-pointer"
+      >
+        <ChevronRight className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+        <span className="text-[10px] font-mono-ui uppercase px-1.5 py-0.5 rounded bg-[var(--bg-input)] text-[var(--ink-muted)] shrink-0">
+          {kind}
+        </span>
+        <span className="text-[12.5px] text-[var(--ink-secondary)] truncate flex-1">{label}</span>
+        <span className="text-[11px] text-[var(--ink-muted)] shrink-0">Expand</span>
+      </button>
+    );
+  }
+
+  return (
+    <div className="relative group/colasset">
+      <button
+        type="button"
+        onClick={onToggle}
+        title={`Collapse ${kind.toLowerCase()}`}
+        className="print-hide opacity-0 group-hover/colasset:opacity-100 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[10.5px] text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer transition-opacity mb-0.5"
+      >
+        <ChevronDown className="w-3 h-3" /> Collapse {kind}
+      </button>
+      {children}
+    </div>
+  );
+}
+
 /* Editable block that renders clickable links & inline formatting when not actively focused */
 function RichEditableText({
   value,
@@ -1717,6 +2387,8 @@ function RichEditableText({
   const ref = useRef<HTMLTextAreaElement | null>(null);
   const [focused, setFocused] = useState(Boolean(autoFocus));
   const [hasSelection, setHasSelection] = useState(false);
+  const [emojiOpen, setEmojiOpen] = useState(false);
+  const [hlOpen, setHlOpen] = useState(false);
 
   const showPreview = !disableRichPreview && !focused && value && hasRichSyntaxOrLink(value);
 
@@ -1744,9 +2416,29 @@ function RichEditableText({
     const updated = `${value.slice(0, start)}${before}${selected}${after}${value.slice(end)}`;
     onChange(updated);
     setHasSelection(false);
+    setHlOpen(false);
     setTimeout(() => {
       el.focus();
       el.setSelectionRange(start + before.length, end + before.length);
+    }, 0);
+  };
+
+  const insertAtCursor = (token: string) => {
+    const el = ref.current;
+    if (!el) {
+      onChange(`${value}${token}`);
+      setEmojiOpen(false);
+      return;
+    }
+    const start = el.selectionStart ?? value.length;
+    const end = el.selectionEnd ?? value.length;
+    const updated = `${value.slice(0, start)}${token}${value.slice(end)}`;
+    onChange(updated);
+    setEmojiOpen(false);
+    setTimeout(() => {
+      el.focus();
+      const pos = start + token.length;
+      el.setSelectionRange(pos, pos);
     }, 0);
   };
 
@@ -1769,7 +2461,7 @@ function RichEditableText({
       {!disableRichPreview && focused && hasSelection ? (
         <div
           onMouseDown={(e) => e.preventDefault()}
-          className="absolute -top-9 left-0 z-30 inline-flex items-center gap-0.5 p-1 rounded-lg surface-elevated"
+          className="absolute -top-10 left-0 z-30 inline-flex items-center gap-0.5 p-1 rounded-lg surface-elevated"
         >
           <button
             type="button"
@@ -1805,12 +2497,56 @@ function RichEditableText({
           </button>
           <button
             type="button"
+            onClick={() => setHlOpen((v) => !v)}
+            className="p-1.5 rounded hover:bg-[var(--bg-hover)] text-[var(--accent)] cursor-pointer"
+            title="Highlight text"
+          >
+            <Highlighter className="w-3.5 h-3.5" />
+          </button>
+          {hlOpen ? (
+            <div className="inline-flex items-center gap-1 px-1.5 border-l border-[var(--border-subtle)]">
+              {(
+                [
+                  ['amber', '#facc15', '==', '=='],
+                  ['sky', '#60a5fa', '==sky:', '=='],
+                  ['emerald', '#4ade80', '==emerald:', '=='],
+                  ['rose', '#f472b6', '==rose:', '=='],
+                  ['violet', '#a78bfa', '==violet:', '=='],
+                ] as const
+              ).map(([lbl, hex, pre, post]) => (
+                <button
+                  key={lbl}
+                  type="button"
+                  title={`Highlight ${lbl}`}
+                  onClick={() => wrapSelection(pre, post)}
+                  className="w-3.5 h-3.5 rounded-full cursor-pointer border border-black/20"
+                  style={{ backgroundColor: hex }}
+                />
+              ))}
+            </div>
+          ) : null}
+          <button
+            type="button"
             onClick={() => wrapSelection('[', '](https://)')}
             className="p-1.5 rounded hover:bg-[var(--bg-hover)] text-[var(--accent)] cursor-pointer"
             title="Turn into link"
           >
             <Link2 className="w-3.5 h-3.5" />
           </button>
+          <button
+            type="button"
+            onClick={() => setEmojiOpen((v) => !v)}
+            className="p-1.5 rounded hover:bg-[var(--bg-hover)] text-[var(--ink-secondary)] cursor-pointer"
+            title="Insert emoji or inline vector"
+          >
+            <Smile className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      ) : null}
+
+      {emojiOpen ? (
+        <div className="absolute -top-2 left-0 -translate-y-full z-40">
+          <EmojiVectorPicker onPick={insertAtCursor} onClose={() => setEmojiOpen(false)} />
         </div>
       ) : null}
 
@@ -1823,6 +2559,7 @@ function RichEditableText({
         onBlur={() => {
           setFocused(false);
           setHasSelection(false);
+          setHlOpen(false);
         }}
         onSelect={(e) => {
           const el = e.currentTarget;

@@ -1,5 +1,6 @@
 import React from 'react';
 import type { PlatformType } from '../types';
+import { INLINE_VECTORS } from './EmojiVectorPicker';
 
 interface RichPostTextProps {
   text: string;
@@ -185,9 +186,9 @@ function parseMarkdownInline(
   platform: PlatformType | undefined,
   keyPrefix: string
 ): React.ReactNode[] {
-  // Markdown inline tokens: [label](url), `code`, **bold**, ~~strike~~, *italic*
+  // Markdown inline tokens: [vec:key], [label](url), `code`, ==color:text== / ==highlight==, **bold**, ~~strike~~, *italic*
   const mdRe =
-    /(\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|`([^`]+)`|\*\*([^*]+)\*\*|~~([^~]+)~~|\*([^*\n]+)\*)/g;
+    /(\[vec:([a-z0-9_]+)\]|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|`([^`]+)`|==(?:(amber|yellow|sky|emerald|rose|violet):)?([^=\n]+)==|\*\*([^*]+)\*\*|~~([^~]+)~~|\*([^*\n]+)\*)/gi;
 
   const nodes: React.ReactNode[] = [];
   let lastIndex = 0;
@@ -205,44 +206,77 @@ function parseMarkdownInline(
       );
     }
 
-    if (match[2] && match[3] && isSafeHref(match[3])) {
+    if (match[2] !== undefined) {
+      const vec = INLINE_VECTORS[match[2].toLowerCase()];
+      if (vec) {
+        const Icon = vec.Icon;
+        nodes.push(
+          <span
+            key={`${keyPrefix}-v-${idx}`}
+            title={vec.label}
+            className="inline-flex items-center align-text-bottom mx-0.5 text-[var(--accent)]"
+          >
+            <Icon className="w-[1em] h-[1em]" />
+          </span>
+        );
+      } else {
+        nodes.push(match[0]);
+      }
+    } else if (match[3] && match[4] && isSafeHref(match[4])) {
       nodes.push(
         <a
           key={`${keyPrefix}-md-${idx}`}
-          href={match[3]}
+          href={match[4]}
           target="_blank"
           rel="noopener noreferrer"
           onClick={(e) => e.stopPropagation()}
           className="text-[var(--accent)] underline decoration-[var(--accent)]/40 hover:decoration-[var(--accent)] underline-offset-2"
         >
-          {match[2]}
+          {match[3]}
         </a>
       );
-    } else if (match[4] !== undefined) {
+    } else if (match[5] !== undefined) {
       nodes.push(
         <code
           key={`${keyPrefix}-c-${idx}`}
           className="font-mono-ui text-[0.88em] px-1.5 py-0.5 rounded bg-[var(--bg-input)] border border-[var(--border-subtle)] text-[var(--accent)]"
         >
-          {match[4]}
+          {match[5]}
         </code>
       );
-    } else if (match[5] !== undefined) {
+    } else if (match[7] !== undefined) {
+      const col = (match[6] || '').toLowerCase();
+      const cls =
+        col === 'sky'
+          ? 'ont-hl ont-hl-sky'
+          : col === 'emerald'
+          ? 'ont-hl ont-hl-emerald'
+          : col === 'rose'
+          ? 'ont-hl ont-hl-rose'
+          : col === 'violet'
+          ? 'ont-hl ont-hl-violet'
+          : 'ont-hl';
+      nodes.push(
+        <mark key={`${keyPrefix}-hl-${idx}`} className={cls}>
+          {parsePlainWithLinks(match[7], platform, `${keyPrefix}-hlp-${idx}`)}
+        </mark>
+      );
+    } else if (match[8] !== undefined) {
       nodes.push(
         <strong key={`${keyPrefix}-b-${idx}`} className="font-semibold text-[var(--ink)]">
-          {parsePlainWithLinks(match[5], platform, `${keyPrefix}-bp-${idx}`)}
+          {parsePlainWithLinks(match[8], platform, `${keyPrefix}-bp-${idx}`)}
         </strong>
       );
-    } else if (match[6] !== undefined) {
+    } else if (match[9] !== undefined) {
       nodes.push(
         <del key={`${keyPrefix}-s-${idx}`} className="line-through text-[var(--ink-muted)]">
-          {parsePlainWithLinks(match[6], platform, `${keyPrefix}-sp-${idx}`)}
+          {parsePlainWithLinks(match[9], platform, `${keyPrefix}-sp-${idx}`)}
         </del>
       );
-    } else if (match[7] !== undefined) {
+    } else if (match[10] !== undefined) {
       nodes.push(
         <em key={`${keyPrefix}-i-${idx}`} className="italic">
-          {parsePlainWithLinks(match[7], platform, `${keyPrefix}-ip-${idx}`)}
+          {parsePlainWithLinks(match[10], platform, `${keyPrefix}-ip-${idx}`)}
         </em>
       );
     } else {
@@ -274,7 +308,7 @@ export function RichPostText({
 }
 
 export function hasRichSyntaxOrLink(text: string): boolean {
-  return /(https?:\/\/|www\.|t\.co\/|\*\*[^*]+\*\*|~~[^~]+~~|`[^`]+`|\[[^\]]+\]\(https?:\/\/|\*[^*\n]+\*)/i.test(
+  return /(https?:\/\/|www\.|t\.co\/|\*\*[^*]+\*\*|~~[^~]+~~|==[^=\n]+==|\[vec:[a-z0-9_]+\]|`[^`]+`|\[[^\]]+\]\(https?:\/\/|\*[^*\n]+\*)/i.test(
     text
   );
 }

@@ -378,9 +378,17 @@ interface FreeWriteCanvasProps {
   data: PageCanvasData;
   onChange: (next: PageCanvasData) => void;
   onExit: () => void;
+  hiddenHeadingIds?: Set<string>;
+  resolveHeadingId?: (y: number) => string | null;
 }
 
-export function FreeWriteCanvas({ active, data, onChange }: FreeWriteCanvasProps) {
+export function FreeWriteCanvas({
+  active,
+  data,
+  onChange,
+  hiddenHeadingIds,
+  resolveHeadingId,
+}: FreeWriteCanvasProps) {
   const layerRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -548,6 +556,7 @@ export function FreeWriteCanvas({ active, data, onChange }: FreeWriteCanvasProps
       imageUrl: json.url,
       color: 'ink',
       zIndex: dataRef.current.nodes.length + 1,
+      linkedHeadingId: resolveHeadingId ? resolveHeadingId(y) : null,
     };
     commit({ ...dataRef.current, nodes: [...dataRef.current.nodes, newNode] });
     setSelectedNodeId(newNode.id);
@@ -616,11 +625,12 @@ export function FreeWriteCanvas({ active, data, onChange }: FreeWriteCanvasProps
       image: { w: 260, h: 180, text: '', fill: false },
     };
     const cfg = defaults[type];
+    const nodeY = Math.max(12, Math.round(y - cfg.h / 2));
     const node: CanvasNode = {
       id: makeId('cn'),
       type,
       x: Math.max(12, Math.round(x - cfg.w / 2)),
-      y: Math.max(12, Math.round(y - cfg.h / 2)),
+      y: nodeY,
       w: cfg.w,
       h: cfg.h,
       text: cfg.text,
@@ -630,6 +640,7 @@ export function FreeWriteCanvas({ active, data, onChange }: FreeWriteCanvasProps
       dashed: cfg.dashed,
       strokeWidth: 2,
       zIndex: type === 'frame' ? 2 : dataRef.current.nodes.length + 10,
+      linkedHeadingId: resolveHeadingId ? resolveHeadingId(nodeY) : null,
     };
     commit({ ...dataRef.current, nodes: [...dataRef.current.nodes, node] });
     setSelectedNodeId(node.id);
@@ -736,7 +747,18 @@ export function FreeWriteCanvas({ active, data, onChange }: FreeWriteCanvasProps
 
   const handleGlobalPointerUp = () => {
     if (dragBend) setDragBend(null);
-    if (dragNode) setDragNode(null);
+    if (dragNode) {
+      if (resolveHeadingId) {
+        const curNode = dataRef.current.nodes.find((n) => n.id === dragNode.id);
+        if (curNode) {
+          const nextHeadingId = resolveHeadingId(curNode.y);
+          if (curNode.linkedHeadingId !== nextHeadingId) {
+            updateNode(curNode.id, { linkedHeadingId: nextHeadingId }, false);
+          }
+        }
+      }
+      setDragNode(null);
+    }
     if (resizeNode) setResizeNode(null);
 
     if (activeStroke) {
@@ -819,6 +841,30 @@ export function FreeWriteCanvas({ active, data, onChange }: FreeWriteCanvasProps
     }
     return { w: maxW, h: maxH };
   }, [data.nodes, data.edges]);
+
+  const visibleNodeIds = useMemo(() => {
+    const s = new Set<string>();
+    for (const n of data.nodes) {
+      if (n.linkedHeadingId && hiddenHeadingIds?.has(n.linkedHeadingId)) continue;
+      s.add(n.id);
+    }
+    return s;
+  }, [data.nodes, hiddenHeadingIds]);
+
+  const visibleNodes = useMemo(
+    () => data.nodes.filter((n) => visibleNodeIds.has(n.id)),
+    [data.nodes, visibleNodeIds]
+  );
+
+  const visibleEdges = useMemo(
+    () =>
+      data.edges.filter((e) => {
+        if (e.fromId && !visibleNodeIds.has(e.fromId)) return false;
+        if (e.toId && !visibleNodeIds.has(e.toId)) return false;
+        return true;
+      }),
+    [data.edges, visibleNodeIds]
+  );
 
   const selectedNode = selectedNodeId ? nodeMap.get(selectedNodeId) : undefined;
   const selectedEdge = selectedEdgeId ? data.edges.find((e) => e.id === selectedEdgeId) : undefined;
@@ -905,7 +951,7 @@ export function FreeWriteCanvas({ active, data, onChange }: FreeWriteCanvasProps
             />
           ) : null}
 
-          {data.edges.map((edge) => {
+          {visibleEdges.map((edge) => {
             let p1 = { x: edge.x1 || 0, y: edge.y1 || 0, nx: 1, ny: 0 };
             let p2 = { x: edge.x2 || 0, y: edge.y2 || 0, nx: -1, ny: 0 };
             if (edge.fromId && edge.toId) {
@@ -1025,7 +1071,7 @@ export function FreeWriteCanvas({ active, data, onChange }: FreeWriteCanvasProps
         </svg>
 
         {/* Nodes */}
-        {data.nodes.map((node) => {
+        {visibleNodes.map((node) => {
           const isSel = active && selectedNodeId === node.id;
           const isEditing = active && editingNodeId === node.id;
           const isHoverTarget = connecting?.hoverNodeId === node.id;
@@ -1388,7 +1434,7 @@ export function FreeWriteCanvas({ active, data, onChange }: FreeWriteCanvasProps
 
             <div className="w-px h-5 bg-[var(--border-strong)] mx-1" />
 
-            <ToolBtn active={Boolean(data.showDotGrid)} onClick={() => commit({ ...dataRef.current, showDotGrid: !dataRef.current.showDotGrid }, false)} title="Keep subtle dot grid visible when Free Write is off" icon={<Grid3X3 className="w-4 h-4" />} />
+            <ToolBtn active={data.showDotGrid !== false} onClick={() => commit({ ...dataRef.current, showDotGrid: data.showDotGrid === false ? true : false }, false)} title="Show subtle dotted grid pattern when Free Write is off" icon={<Grid3X3 className="w-4 h-4" />} />
             <ToolBtn active={false} disabled={!history.length} onClick={handleUndo} title="Undo (Ctrl+Z)" icon={<Undo2 className="w-4 h-4" />} />
             <ToolBtn active={false} disabled={!data.nodes.length && !data.edges.length && !data.strokes.length} onClick={() => { commit({ nodes: [], edges: [], strokes: [], showDotGrid: data.showDotGrid }); setSelectedNodeId(null); setSelectedEdgeId(null); }} title="Clear Free Write layer" icon={<Trash2 className="w-4 h-4 text-[var(--danger)]" />} />
           </div>

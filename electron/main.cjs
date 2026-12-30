@@ -196,6 +196,22 @@ function createWindow(url) {
     return { action: 'deny' };
   });
 
+  // Intercept Alt+Space before Windows opens the native system window menu
+  mainWindow.webContents.on('before-input-event', (event, input) => {
+    if (
+      input.type === 'keyDown' &&
+      input.alt &&
+      !input.control &&
+      !input.meta &&
+      (input.code === 'Space' || input.key === ' ')
+    ) {
+      event.preventDefault();
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('desktop:toggle-ont-ai');
+      }
+    }
+  });
+
   mainWindow.loadURL(url);
   mainWindow.on('closed', () => {
     mainWindow = null;

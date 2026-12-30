@@ -17,8 +17,10 @@ import {
   PanelLeftClose,
   Sparkles,
 } from 'lucide-react';
-import type { AppRoute, PageMeta } from '../types';
+import type { AppRoute, PageMeta, ThemeId } from '../types';
+import { isLightTheme } from '../lib/themes';
 import { OntorageLogo, PageIcon } from './Icons';
+import { HoverHint } from './HoverPreview';
 
 interface SidebarProps {
   route: AppRoute;
@@ -26,7 +28,7 @@ interface SidebarProps {
   trashedPages: PageMeta[];
   taskCount: number;
   mediaCount: number;
-  theme: 'dark' | 'light';
+  theme: ThemeId;
   onNavigate: (route: AppRoute) => void;
   onOpenSearch: () => void;
   onOpenPaste: () => void;
@@ -36,7 +38,7 @@ interface SidebarProps {
   onTrashPage: (pageId: string) => void;
   onRestorePage: (pageId: string) => void;
   onDeletePermanent: (pageId: string) => void;
-  onToggleTheme: () => void;
+  onToggleTheme: (origin?: { x: number; y: number }) => void;
   onOpenSettings: () => void;
   onCollapse: () => void;
 }
@@ -76,6 +78,12 @@ export function Sidebar({
 
     return (
       <div key={page.id}>
+        <HoverHint
+          title={page.title || 'Untitled'}
+          desc={kids.length > 0 ? `Contains ${kids.length} sub-page${kids.length > 1 ? 's' : ''}` : 'Click to open note & Free Write canvas'}
+          badge={`Updated ${new Date(page.updatedAt).toLocaleDateString()}${page.isFavorite ? ' · Pinned' : ''}`}
+          side="right"
+        >
         <div
           className={`group flex items-center gap-1 rounded-lg pr-1 py-1 text-[13px] cursor-pointer ${
             active
@@ -140,6 +148,7 @@ export function Sidebar({
             </button>
           </div>
         </div>
+        </HoverHint>
         {kids.length > 0 && isExpanded ? kids.map((k) => renderPageNode(k, depth + 1)) : null}
       </div>
     );
@@ -199,32 +208,40 @@ export function Sidebar({
 
       {/* Core Navigation */}
       <nav className="px-2 flex flex-col gap-0.5 py-1">
-        <NavItem
-          active={route.view === 'home'}
-          icon={<Home className="w-4 h-4" />}
-          label="Home"
-          onClick={() => onNavigate({ view: 'home' })}
-        />
-        <NavItem
-          active={route.view === 'planner'}
-          icon={<LayoutGrid className="w-4 h-4" />}
-          label="Planner"
-          badge={taskCount}
-          onClick={() => onNavigate({ view: 'planner' })}
-        />
-        <NavItem
-          active={route.view === 'vault'}
-          icon={<Film className="w-4 h-4" />}
-          label="Media Vault"
-          badge={mediaCount}
-          onClick={() => onNavigate({ view: 'vault' })}
-        />
-        <NavItem
-          active={false}
-          icon={<Sparkles className="w-4 h-4 text-[var(--accent)]" />}
-          label="Ont Ai"
-          onClick={onOpenOntAi}
-        />
+        <HoverHint title="Home" desc="Workspace overview, quick actions, and recent clips" side="right">
+          <NavItem
+            active={route.view === 'home'}
+            icon={<Home className="w-4 h-4" />}
+            label="Home"
+            onClick={() => onNavigate({ view: 'home' })}
+          />
+        </HoverHint>
+        <HoverHint title="Planner" desc="Kanban board, table, and calendar for tasks" badge={`${taskCount} open`} side="right">
+          <NavItem
+            active={route.view === 'planner'}
+            icon={<LayoutGrid className="w-4 h-4" />}
+            label="Planner"
+            badge={taskCount}
+            onClick={() => onNavigate({ view: 'planner' })}
+          />
+        </HoverHint>
+        <HoverHint title="Media Vault" desc="Playable X.com posts, YouTube, Reels, uploads & web clips" badge={`${mediaCount} saved`} side="right">
+          <NavItem
+            active={route.view === 'vault'}
+            icon={<Film className="w-4 h-4" />}
+            label="Media Vault"
+            badge={mediaCount}
+            onClick={() => onNavigate({ view: 'vault' })}
+          />
+        </HoverHint>
+        <HoverHint title="Ont Ai" desc="Multi-provider free AI assistant for writing & planning" shortcut="Alt+Space" side="right">
+          <NavItem
+            active={false}
+            icon={<Sparkles className="w-4 h-4 text-[var(--accent)]" />}
+            label="Ont Ai"
+            onClick={onOpenOntAi}
+          />
+        </HoverHint>
       </nav>
 
       {/* Scrollable Page Lists */}
@@ -333,22 +350,24 @@ export function Sidebar({
         </button>
 
         <div className="flex items-center gap-0.5">
-          <button
-            type="button"
-            onClick={onToggleTheme}
-            className="p-1.5 rounded-lg btn-ghost cursor-pointer"
-            title="Toggle theme"
-          >
-            {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-          </button>
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            className="p-1.5 rounded-lg btn-ghost cursor-pointer"
-            title="Workspace settings"
-          >
-            <Settings className="w-3.5 h-3.5" />
-          </button>
+          <HoverHint title="Cycle Theme" desc="Switch theme with circular ripple transition (6 themes in Settings)" side="top">
+            <button
+              type="button"
+              onClick={(e) => onToggleTheme({ x: e.clientX, y: e.clientY })}
+              className="p-1.5 rounded-lg btn-ghost cursor-pointer"
+            >
+              {isLightTheme(theme) ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
+            </button>
+          </HoverHint>
+          <HoverHint title="Settings & MCP" desc="Themes, fonts, API keys, OTA updates & MCP snippets" side="top">
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="p-1.5 rounded-lg btn-ghost cursor-pointer"
+            >
+              <Settings className="w-3.5 h-3.5" />
+            </button>
+          </HoverHint>
         </div>
       </div>
     </aside>

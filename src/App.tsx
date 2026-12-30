@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { PanelLeft, Loader2, CheckCircle2, AlertCircle } from 'lucide-react';
 import type {
   AppRoute,
@@ -8,22 +8,27 @@ import type {
   PageDetail,
   PageMeta,
   TaskItem,
+  ThemeId,
   WorkspaceSettings,
 } from './types';
+import type { DesktopUpdateState } from './vite-env';
 import { api } from './lib/api';
 import { makeId } from './lib/platforms';
+import { THEMES, applyThemeWithRipple, isLightTheme } from './lib/themes';
 import { markdownToPageBlocks } from './lib/markdownToBlocks';
 import { Sidebar } from './components/Sidebar';
 import { CommandPalette } from './components/CommandPalette';
+import { EssentialBar } from './components/EssentialBar';
 import { PasteEmbedModal } from './components/PasteEmbedModal';
 import { TheatreModal } from './components/TheatreModal';
 import { SettingsModal } from './components/SettingsModal';
 import { OntAiBubble } from './components/OntAiBubble';
 import { OntAiPanel } from './components/OntAiPanel';
+import { OtaUpdateBanner } from './components/OtaUpdateBanner';
 import { HomeView } from './views/HomeView';
 import { PlannerView } from './views/PlannerView';
 import { MediaVaultView } from './views/MediaVaultView';
-import { PageEditorView } from './views/PageEditorView';
+import { PageEditorView, type PageEditorActions } from './views/PageEditorView';
 
 const DEFAULT_SETTINGS: WorkspaceSettings = {
   theme: 'dark',
@@ -48,12 +53,16 @@ export default function App() {
 
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [essentialOpen, setEssentialOpen] = useState(false);
   const [pasteOpen, setPasteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [ontAiOpen, setOntAiOpen] = useState(false);
   const [aiKeysRevision, setAiKeysRevision] = useState(0);
   const [theatreItem, setTheatreItem] = useState<MediaItem | null>(null);
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [otaBannerState, setOtaBannerState] = useState<DesktopUpdateState | null>(null);
+  const [otaDismissed, setOtaDismissed] = useState(false);
+  const editorActionsRef = useRef<PageEditorActions | null>(null);
 
   const pages = allPages.filter((p) => !p.isTrashed);
   const trashedPages = allPages.filter((p) => p.isTrashed);
@@ -112,11 +121,17 @@ export default function App() {
     };
   }, [route]);
 
-  // Global keyboard shortcuts
+  // Global keyboard shortcuts (Ctrl+Space Essential Bar, Alt+Space Ont Ai, Ctrl+K Palette, etc.)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const mod = e.ctrlKey || e.metaKey;
-      if (mod && e.key.toLowerCase() === 'k') {
+      if (mod && !e.altKey && (e.code === 'Space' || e.key === ' ')) {
+        e.preventDefault();
+        setEssentialOpen((v) => !v);
+      } else if (e.altKey && !mod && (e.code === 'Space' || e.key === ' ')) {
+        e.preventDefault();
+        setOntAiOpen((v) => !v);
+      } else if (mod && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setPaletteOpen((v) => !v);
       } else if (mod && e.shiftKey && e.key.toLowerCase() === 'v') {
@@ -131,7 +146,27 @@ export default function App() {
       }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    const unsubOntAi = window.ontorageDesktop?.onToggleOntAi?.(() => {
+      setOntAiOpen((v) => !v);
+    });
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      if (unsubOntAi) unsubOntAi();
+    };
+  }, []);
+
+  // Desktop OTA update banner subscription
+  useEffect(() => {
+    const bridge = window.ontorageDesktop;
+    if (!bridge) return;
+    bridge
+      .getInfo()
+      .then((info) => setOtaBannerState(info.updateState))
+      .catch(() => {});
+    return bridge.onUpdateStatus((st) => {
+      setOtaBannerState(st);
+      if (st.status === 'ready') setOtaDismissed(false);
+    });
   }, []);
 
   // Keep theatre modal synced with latest media updates
@@ -336,9 +371,27 @@ export default function App() {
     setSettings(updated);
   };
 
-  const handleToggleTheme = () => {
-    const next = settings.theme === 'dark' ? 'light' : 'dark';
-    handleSaveSettings({ theme: next, xEmbedTheme: next });
+  const handleChangeTheme = useCallback(
+    (nextTheme: ThemeId, origin?: { x: number; y: number }) => {
+      applyThemeWithRipple(
+        nextTheme,
+        () => {
+          handleSaveSettings({
+            theme: nextTheme,
+            xEmbedTheme: isLightTheme(nextTheme) ? 'light' : 'dark',
+          });
+        },
+        origin
+      );
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
+
+  const handleToggleTheme = (origin?: { x: number; y: number }) => {
+    const idx = THEMES.findIndex((t) => t.id === settings.theme);
+    const next = THEMES[(idx + 1) % THEMES.length].id;
+    handleChangeTheme(next, origin);
   };
 
   const handleCreateTaskFromMedia = async (item: MediaItem) => {
@@ -460,6 +513,9 @@ export default function App() {
             onUpdateTask={handleUpdateTask}
             onDeleteTask={handleDeleteTask}
             onOpenPage={(pageId) => setRoute({ view: 'page', pageId })}
+            onRegisterActions={(acts) => {
+              editorActionsRef.current = acts;
+            }}
           />
         ) : (
           <div className="h-full flex items-center justify-center text-[var(--ink-muted)] gap-2">
@@ -541,6 +597,37 @@ export default function App() {
         onInsertMarkdownIntoPage={handleInsertMarkdownIntoPage}
         onOpenSettings={() => setSettingsOpen(true)}
       />
+
+      {/* Premiere Pro-style Rectangular Essential Bar (Ctrl+Space) */}
+      <EssentialBar
+        open={essentialOpen}
+        onClose={() => setEssentialOpen(false)}
+        pages={pages}
+        tasks={tasks}
+        media={media}
+        currentPageId={route.view === 'page' ? route.pageId : null}
+        onOpenPage={(pageId) => setRoute({ view: 'page', pageId })}
+        onNavigate={(view) => setRoute({ view })}
+        onCreatePage={() => handleCreatePage(null)}
+        onInsertBlock={(type) => editorActionsRef.current?.insertBlock(type)}
+        onInsertTemplate={(tpl) => editorActionsRef.current?.insertTemplate(tpl)}
+        onChangeTheme={handleChangeTheme}
+        onToggleOntAi={() => setOntAiOpen((v) => !v)}
+        onToggleFreeWrite={() => editorActionsRef.current?.toggleFreeWrite()}
+        onToggleComments={() => editorActionsRef.current?.toggleComments()}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onExportPdf={() => editorActionsRef.current?.exportPdf()}
+        onExportMd={() => editorActionsRef.current?.exportMd()}
+      />
+
+      {/* OTA Update Floating Banner (Windows desktop app) */}
+      {!otaDismissed ? (
+        <OtaUpdateBanner
+          state={otaBannerState}
+          onInstall={() => window.ontorageDesktop?.installUpdate()}
+          onDismiss={() => setOtaDismissed(true)}
+        />
+      ) : null}
 
       {/* Toast */}
       {toast ? (

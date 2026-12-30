@@ -12,6 +12,7 @@ import type {
   AiChatSummary,
   AiMessage,
   PageCanvasData,
+  PageComment,
 } from '../types';
 
 import { localFallbackApi } from './localFallbackApi';
@@ -75,6 +76,21 @@ const serverApi = {
       method: 'PUT',
       body: JSON.stringify(data),
     }),
+  listComments: (pageId: string) => request<PageComment[]>(`/api/pages/${pageId}/comments`),
+  createComment: (pageId: string, data: { blockId?: string | null; author?: string; content: string }) =>
+    request<PageComment>(`/api/pages/${pageId}/comments`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  updateComment: (commentId: string, patch: Partial<PageComment>) =>
+    request<PageComment>(`/api/comments/${commentId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  deleteComment: (commentId: string) =>
+    request<{ ok: boolean }>(`/api/comments/${commentId}`, { method: 'DELETE' }),
+  getMcpInfo: () =>
+    request<{ mcpScript: string; dataDir: string; nodeCommand: string; exists: boolean }>('/api/mcp-info'),
   deletePage: (id: string, permanent = false) =>
     request<{ ok: boolean }>(`/api/pages/${id}${permanent ? '?permanent=true' : ''}`, {
       method: 'DELETE',

@@ -20,6 +20,7 @@ export interface OntorageDesktopBridge {
   checkForUpdates: () => Promise<DesktopUpdateState>;
   installUpdate: () => Promise<void>;
   onUpdateStatus: (cb: (state: DesktopUpdateState) => void) => () => void;
+  onToggleOntAi?: (cb: () => void) => () => void;
 }
 
 declare global {

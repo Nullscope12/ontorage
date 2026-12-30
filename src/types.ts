@@ -122,7 +122,55 @@ export type BlockType =
   | 'toc'
   | 'bookmark'
   | 'subpage'
+  | 'html'
+  | 'form'
   | 'board_ref';
+
+export type BlockBgColor =
+  | 'none'
+  | 'amber'
+  | 'sky'
+  | 'emerald'
+  | 'rose'
+  | 'violet'
+  | 'slate'
+  | 'lime';
+
+export interface FormField {
+  id: string;
+  label: string;
+  type: 'text' | 'textarea' | 'email' | 'number' | 'select' | 'checkbox' | 'date';
+  required?: boolean;
+  options?: string[];
+  placeholder?: string;
+}
+
+export interface FormSubmission {
+  id: string;
+  submittedAt: string;
+  values: Record<string, string | boolean>;
+}
+
+export interface CommentReply {
+  id: string;
+  author: string;
+  content: string;
+  createdAt: string;
+}
+
+export interface PageComment {
+  id: string;
+  pageId: string;
+  blockId: string | null;
+  author: string;
+  content: string;
+  resolved: boolean;
+  replies: CommentReply[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ThemeId = 'dark' | 'light' | 'midnight' | 'forest' | 'sunset' | 'paper';
 
 export interface BookmarkData {
   url: string;
@@ -141,6 +189,9 @@ export interface ColumnData {
 export interface BlockProps {
   checked?: boolean;
   open?: boolean;
+  linked?: boolean;
+  collapsed?: boolean;
+  bgColor?: BlockBgColor;
   body?: string;
   icon?: string;
   color?: 'amber' | 'sky' | 'emerald' | 'rose' | 'neutral';
@@ -155,6 +206,12 @@ export interface BlockProps {
   cols?: ColumnData[];
   bookmark?: BookmarkData;
   subpageId?: string;
+  htmlMode?: 'preview' | 'code' | 'split';
+  htmlHeight?: 'compact' | 'medium' | 'tall';
+  formTitle?: string;
+  formDescription?: string;
+  formFields?: FormField[];
+  formSubmissions?: FormSubmission[];
 }
 
 export interface PageBlock {
@@ -215,7 +272,7 @@ export interface TaskItem {
 }
 
 export interface WorkspaceSettings {
-  theme: 'dark' | 'light';
+  theme: ThemeId;
   xPreferDirect: boolean;
   useMediaProxy: boolean;
   xEmbedTheme: 'dark' | 'light';
@@ -313,6 +370,7 @@ export interface CanvasNode {
   dashed?: boolean;
   fontSize?: number;
   zIndex?: number;
+  linkedHeadingId?: string | null;
 }
 
 export interface CanvasEdge {

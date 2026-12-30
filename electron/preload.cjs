@@ -10,4 +10,9 @@ contextBridge.exposeInMainWorld('ontorageDesktop', {
     ipcRenderer.on('desktop:update-status', listener);
     return () => ipcRenderer.removeListener('desktop:update-status', listener);
   },
+  onToggleOntAi: (callback) => {
+    const listener = () => callback();
+    ipcRenderer.on('desktop:toggle-ont-ai', listener);
+    return () => ipcRenderer.removeListener('desktop:toggle-ont-ai', listener);
+  },
 });

@@ -8,6 +8,7 @@ import type {
   MediaStatus,
   PageBlock,
   PageCanvasData,
+  PageComment,
   PageDetail,
   PageMeta,
   TaskItem,
@@ -380,7 +381,7 @@ export const localFallbackApi = {
   },
   getPageCanvas: async (id: string): Promise<PageCanvasData> => {
     const map = loadJson<Record<string, PageCanvasData>>(KEY_CANVAS, {});
-    return map[id] || { nodes: [], edges: [], strokes: [], showDotGrid: false };
+    return map[id] || { nodes: [], edges: [], strokes: [], showDotGrid: true };
   },
   savePageCanvas: async (id: string, data: PageCanvasData): Promise<PageCanvasData> => {
     const map = loadJson<Record<string, PageCanvasData>>(KEY_CANVAS, {});
@@ -388,6 +389,56 @@ export const localFallbackApi = {
     saveJson(KEY_CANVAS, { ...map, [id]: saved });
     return saved;
   },
+  listComments: async (pageId: string): Promise<PageComment[]> => {
+    const map = loadJson<Record<string, PageComment[]>>('ontorage:web:comments', {});
+    return map[pageId] || [];
+  },
+  createComment: async (pageId: string, data: { blockId?: string | null; author?: string; content: string }): Promise<PageComment> => {
+    const map = loadJson<Record<string, PageComment[]>>('ontorage:web:comments', {});
+    const now = new Date().toISOString();
+    const created: PageComment = {
+      id: makeId('cmt'),
+      pageId,
+      blockId: data.blockId || null,
+      author: data.author || 'You',
+      content: data.content,
+      resolved: false,
+      replies: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    saveJson('ontorage:web:comments', { ...map, [pageId]: [...(map[pageId] || []), created] });
+    return created;
+  },
+  updateComment: async (commentId: string, patch: Partial<PageComment>): Promise<PageComment> => {
+    const map = loadJson<Record<string, PageComment[]>>('ontorage:web:comments', {});
+    let found: PageComment | null = null;
+    for (const pid of Object.keys(map)) {
+      map[pid] = map[pid].map((c) => {
+        if (c.id === commentId) {
+          found = { ...c, ...patch, updatedAt: new Date().toISOString() };
+          return found;
+        }
+        return c;
+      });
+    }
+    saveJson('ontorage:web:comments', map);
+    return found!;
+  },
+  deleteComment: async (commentId: string) => {
+    const map = loadJson<Record<string, PageComment[]>>('ontorage:web:comments', {});
+    for (const pid of Object.keys(map)) {
+      map[pid] = map[pid].filter((c) => c.id !== commentId);
+    }
+    saveJson('ontorage:web:comments', map);
+    return { ok: true };
+  },
+  getMcpInfo: async () => ({
+    mcpScript: 'mcp/ontorage-mcp.mjs',
+    dataDir: '%APPDATA%\\Ontorage\\data',
+    nodeCommand: 'node',
+    exists: false,
+  }),
   deletePage: async (id: string, permanent = false) => {
     const pages = loadJson<PageMeta[]>(KEY_PAGES, []);
     if (!permanent) {

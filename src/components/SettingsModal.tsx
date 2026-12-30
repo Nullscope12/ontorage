@@ -3,8 +3,6 @@ import {
   X,
   Download,
   Upload,
-  Sun,
-  Moon,
   Check,
   RefreshCw,
   KeyRound,
@@ -14,11 +12,15 @@ import {
   ExternalLink,
   Loader2,
   AlertCircle,
+  Copy,
+  Plug,
+  Palette,
 } from 'lucide-react';
 import type { DesktopUpdateState } from '../vite-env';
-import type { AiKeyStatus, AiProvider, PageFontStyle, WorkspaceSettings } from '../types';
+import type { AiKeyStatus, AiProvider, PageFontStyle, ThemeId, WorkspaceSettings } from '../types';
 import { api } from '../lib/api';
 import { FONT_OPTIONS } from '../lib/fonts';
+import { THEMES, applyThemeWithRipple, isLightTheme } from '../lib/themes';
 
 const AI_PROVIDERS: Array<{
   id: AiProvider;
@@ -83,6 +85,17 @@ export function SettingsModal({
   });
   const [keyBusy, setKeyBusy] = useState<AiProvider | 'refresh' | null>(null);
   const [keyFeedback, setKeyFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [mcpInfo, setMcpInfo] = useState<{ mcpScript: string; dataDir: string; nodeCommand: string; exists: boolean } | null>(null);
+  const [mcpClient, setMcpClient] = useState<'claude_desktop' | 'claude_code' | 'codex' | 'antigravity' | 'qoder' | 'opencode' | 'deepseek'>('claude_desktop');
+  const [mcpCopied, setMcpCopied] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    api
+      .getMcpInfo()
+      .then((info) => setMcpInfo(info))
+      .catch(() => {});
+  }, [open]);
 
   useEffect(() => {
     const bridge = window.ontorageDesktop;
@@ -202,33 +215,55 @@ export function SettingsModal({
         </div>
 
         <div className="p-5 flex flex-col gap-5 overflow-y-auto">
-          {/* Theme */}
-          <div className="flex items-center justify-between gap-4">
-            <div>
-              <div className="text-[13.5px] font-medium text-[var(--ink)]">Appearance</div>
-              <div className="text-[12px] text-[var(--ink-muted)]">
-                Switch between studio dark and warm paper light.
+          {/* Theme Picker (6 themes with circular ripple transition) */}
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Palette className="w-4 h-4 text-[var(--accent)]" />
+                <span className="text-[13.5px] font-medium text-[var(--ink)]">Themes</span>
               </div>
+              <span className="text-[11px] text-[var(--ink-muted)]">Click any swatch for ripple transition</span>
             </div>
-            <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] p-1">
-              <button
-                type="button"
-                onClick={() => onSave({ theme: 'dark', xEmbedTheme: 'dark' })}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] cursor-pointer ${
-                  settings.theme === 'dark' ? 'bg-[var(--bg-active)] text-[var(--ink)]' : 'text-[var(--ink-muted)]'
-                }`}
-              >
-                <Moon className="w-3.5 h-3.5" /> Dark
-              </button>
-              <button
-                type="button"
-                onClick={() => onSave({ theme: 'light', xEmbedTheme: 'light' })}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] cursor-pointer ${
-                  settings.theme === 'light' ? 'bg-[var(--bg-active)] text-[var(--ink)]' : 'text-[var(--ink-muted)]'
-                }`}
-              >
-                <Sun className="w-3.5 h-3.5" /> Light
-              </button>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              {THEMES.map((t) => {
+                const active = settings.theme === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={(e) => {
+                      applyThemeWithRipple(
+                        t.id,
+                        () =>
+                          onSave({
+                            theme: t.id as ThemeId,
+                            xEmbedTheme: isLightTheme(t.id) ? 'light' : 'dark',
+                          }),
+                        { x: e.clientX, y: e.clientY }
+                      );
+                    }}
+                    className={`p-2.5 rounded-xl border text-left flex items-center gap-2.5 cursor-pointer transition-colors ${
+                      active
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]'
+                    }`}
+                  >
+                    <span
+                      className="w-8 h-8 rounded-lg shrink-0 border border-white/15 relative overflow-hidden"
+                      style={{ backgroundColor: t.swatchBg }}
+                    >
+                      <span
+                        className="absolute inset-x-0 bottom-0 h-2.5"
+                        style={{ backgroundColor: t.swatchAccent }}
+                      />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="text-[12px] font-semibold text-[var(--ink)] truncate">{t.label}</div>
+                      <div className="text-[10px] text-[var(--ink-muted)] truncate">{t.desc}</div>
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           </div>
 
@@ -431,6 +466,107 @@ export function SettingsModal({
             </div>
           ) : null}
 
+          {/* Built-in MCP Server Integration */}
+          <div className="pt-4 border-t border-[var(--border-subtle)] flex flex-col gap-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Plug className="w-4 h-4 text-[var(--accent)]" />
+                <span className="text-[13px] font-medium text-[var(--ink)]">Built-in MCP Server</span>
+              </div>
+              <span className="text-[10.5px] font-mono-ui px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)]">
+                12 tools · stdio
+              </span>
+            </div>
+            <p className="text-[12px] text-[var(--ink-muted)] m-0 leading-relaxed">
+              Connect Claude Desktop, Claude Code, Codex, Antigravity, Qoder, OpenCode, or DeepSeek Harness directly to your local Ontorage workspace database.
+            </p>
+            <div className="flex flex-wrap gap-1">
+              {(
+                [
+                  ['claude_desktop', 'Claude Desktop'],
+                  ['claude_code', 'Claude Code'],
+                  ['codex', 'Codex'],
+                  ['antigravity', 'Antigravity'],
+                  ['qoder', 'Qoder'],
+                  ['opencode', 'OpenCode'],
+                  ['deepseek', 'DeepSeek Harness'],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => {
+                    setMcpClient(id);
+                    setMcpCopied(false);
+                  }}
+                  className={`px-2 py-1 rounded-md text-[11px] border cursor-pointer ${
+                    mcpClient === id
+                      ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
+                      : 'border-[var(--border-subtle)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {(() => {
+              const cmd = mcpInfo?.nodeCommand || 'node';
+              const script = (mcpInfo?.mcpScript || 'mcp/ontorage-mcp.mjs').replace(/\\/g, '/');
+              const dataDir = (mcpInfo?.dataDir || 'data').replace(/\\/g, '/');
+              const snippet =
+                mcpClient === 'claude_code'
+                  ? `claude mcp add ontorage -e ONTORAGE_DATA_DIR="${dataDir}" -- "${cmd}" "${script}"`
+                  : mcpClient === 'codex'
+                  ? `[mcp_servers.ontorage]\ncommand = "${cmd.replace(/\\/g, '/')}"\nargs = ["${script}"]\n\n[mcp_servers.ontorage.env]\nONTORAGE_DATA_DIR = "${dataDir}"`
+                  : mcpClient === 'opencode'
+                  ? JSON.stringify(
+                      {
+                        mcp: {
+                          ontorage: {
+                            type: 'local',
+                            command: [cmd.replace(/\\/g, '/'), script],
+                            environment: { ONTORAGE_DATA_DIR: dataDir },
+                          },
+                        },
+                      },
+                      null,
+                      2
+                    )
+                  : JSON.stringify(
+                      {
+                        mcpServers: {
+                          ontorage: {
+                            command: cmd.replace(/\\/g, '/'),
+                            args: [script],
+                            env: { ONTORAGE_DATA_DIR: dataDir },
+                          },
+                        },
+                      },
+                      null,
+                      2
+                    );
+              return (
+                <div className="relative rounded-xl bg-[var(--bg-input)] border border-[var(--border-subtle)] p-3">
+                  <pre className="m-0 text-[11px] font-mono-ui text-[var(--ink-secondary)] overflow-x-auto whitespace-pre-wrap break-all pr-14">
+                    {snippet}
+                  </pre>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard.writeText(snippet).catch(() => {});
+                      setMcpCopied(true);
+                      setTimeout(() => setMcpCopied(false), 1500);
+                    }}
+                    className="absolute top-2 right-2 inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-[10.5px] text-[var(--ink)] cursor-pointer hover:border-[var(--accent)]"
+                  >
+                    {mcpCopied ? <Check className="w-3 h-3 text-[var(--success)]" /> : <Copy className="w-3 h-3" />}
+                    {mcpCopied ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+              );
+            })()}
+          </div>
+
           {/* Backup */}
           <div className="pt-4 border-t border-[var(--border-subtle)] flex flex-col gap-2.5">
             <div className="text-[13px] font-medium text-[var(--ink)]">Data & Backup</div>
@@ -473,7 +609,7 @@ export function SettingsModal({
                   Windows App & OTA Updates
                 </span>
                 <span className="text-[11px] font-mono-ui text-[var(--ink-muted)]">
-                  v{desktopInfo?.version || '1.0.1'}
+                  v{desktopInfo?.version || '1.1.0'}
                 </span>
               </div>
               {updateState?.message ? (

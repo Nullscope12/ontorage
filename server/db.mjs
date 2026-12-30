@@ -181,6 +181,19 @@ db.exec(`
     updated_at TEXT NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS page_comments (
+    id TEXT PRIMARY KEY,
+    page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+    block_id TEXT NULL,
+    author TEXT NOT NULL DEFAULT 'You',
+    content TEXT NOT NULL,
+    resolved INTEGER NOT NULL DEFAULT 0,
+    replies_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_comments_page ON page_comments(page_id, created_at);
+
   CREATE INDEX IF NOT EXISTS idx_ai_messages_chat ON ai_messages(chat_id, created_at);
 `);
 
@@ -404,14 +417,14 @@ export function deletePage(pageId, permanent = false) {
 export function getPageCanvas(pageId) {
   const row = db.prepare('SELECT data_json, updated_at FROM page_canvas WHERE page_id = ?').get(pageId);
   if (!row) {
-    return { nodes: [], edges: [], strokes: [], showDotGrid: false, updatedAt: null };
+    return { nodes: [], edges: [], strokes: [], showDotGrid: true, updatedAt: null };
   }
   const parsed = parseJson(row.data_json, {});
   return {
     nodes: Array.isArray(parsed.nodes) ? parsed.nodes : [],
     edges: Array.isArray(parsed.edges) ? parsed.edges : [],
     strokes: Array.isArray(parsed.strokes) ? parsed.strokes : [],
-    showDotGrid: Boolean(parsed.showDotGrid),
+    showDotGrid: parsed.showDotGrid !== undefined ? Boolean(parsed.showDotGrid) : true,
     updatedAt: row.updated_at,
   };
 }
@@ -424,13 +437,107 @@ export function savePageCanvas(pageId, data = {}) {
     nodes: Array.isArray(data.nodes) ? data.nodes : [],
     edges: Array.isArray(data.edges) ? data.edges : [],
     strokes: Array.isArray(data.strokes) ? data.strokes : [],
-    showDotGrid: Boolean(data.showDotGrid),
+    showDotGrid: data.showDotGrid !== undefined ? Boolean(data.showDotGrid) : true,
   };
   db.prepare(
     `INSERT INTO page_canvas (page_id, data_json, updated_at) VALUES (?, ?, ?)
      ON CONFLICT(page_id) DO UPDATE SET data_json = excluded.data_json, updated_at = excluded.updated_at`
   ).run(pageId, JSON.stringify(payload), ts);
   return { ...payload, updatedAt: ts };
+}
+
+function formatComment(row) {
+  return {
+    id: row.id,
+    pageId: row.page_id,
+    blockId: row.block_id || null,
+    author: row.author || 'You',
+    content: row.content,
+    resolved: Boolean(row.resolved),
+    replies: parseJson(row.replies_json, []),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function listPageComments(pageId) {
+  return db
+    .prepare('SELECT * FROM page_comments WHERE page_id = ? ORDER BY created_at ASC')
+    .all(pageId)
+    .map(formatComment);
+}
+
+export function createPageComment(pageId, input = {}) {
+  const exists = db.prepare('SELECT id FROM pages WHERE id = ?').get(pageId);
+  if (!exists) return null;
+  const id = uid('cmt');
+  const ts = nowIso();
+  db.prepare(
+    `INSERT INTO page_comments (id, page_id, block_id, author, content, resolved, replies_json, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 0, '[]', ?, ?)`
+  ).run(
+    id,
+    pageId,
+    input.blockId || null,
+    String(input.author || 'You').slice(0, 60),
+    String(input.content || '').trim(),
+    ts,
+    ts
+  );
+  return formatComment(db.prepare('SELECT * FROM page_comments WHERE id = ?').get(id));
+}
+
+export function updatePageComment(commentId, patch = {}) {
+  const existing = db.prepare('SELECT * FROM page_comments WHERE id = ?').get(commentId);
+  if (!existing) return null;
+  const ts = nowIso();
+  const nextReplies = Array.isArray(patch.replies)
+    ? patch.replies
+    : parseJson(existing.replies_json, []);
+  db.prepare(
+    `UPDATE page_comments SET content = ?, resolved = ?, replies_json = ?, updated_at = ? WHERE id = ?`
+  ).run(
+    patch.content !== undefined ? String(patch.content) : existing.content,
+    patch.resolved !== undefined ? (patch.resolved ? 1 : 0) : existing.resolved,
+    JSON.stringify(nextReplies),
+    ts,
+    commentId
+  );
+  return formatComment(db.prepare('SELECT * FROM page_comments WHERE id = ?').get(commentId));
+}
+
+export function deletePageComment(commentId) {
+  db.prepare('DELETE FROM page_comments WHERE id = ?').run(commentId);
+  return { ok: true };
+}
+
+export function searchWorkspace(rawQuery = '') {
+  const q = String(rawQuery || '').trim().toLowerCase();
+  const pages = listPages(false);
+  const tasks = listTasks();
+  const media = listMedia();
+  if (!q) {
+    return { pages: pages.slice(0, 10), tasks: tasks.slice(0, 10), media: media.slice(0, 10), blockMatches: [] };
+  }
+  const blockRows = db
+    .prepare(
+      `SELECT b.id, b.page_id, b.type, b.content, p.title AS page_title
+       FROM blocks b JOIN pages p ON p.id = b.page_id
+       WHERE p.is_trashed = 0 AND LOWER(b.content) LIKE ? LIMIT 25`
+    )
+    .all(`%${q}%`);
+  return {
+    pages: pages.filter((p) => p.title.toLowerCase().includes(q)),
+    tasks: tasks.filter((t) => `${t.title} ${t.description} ${t.tags.join(' ')}`.toLowerCase().includes(q)),
+    media: media.filter((m) => `${m.title} ${m.authorName} ${m.textContent} ${m.url}`.toLowerCase().includes(q)),
+    blockMatches: blockRows.map((b) => ({
+      blockId: b.id,
+      pageId: b.page_id,
+      pageTitle: b.page_title,
+      type: b.type,
+      snippet: b.content.slice(0, 140),
+    })),
+  };
 }
 
 export function replacePageBlocks(pageId, blocks = []) {
