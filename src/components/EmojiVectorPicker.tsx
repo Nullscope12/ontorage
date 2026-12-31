@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Star,
   Rocket,
@@ -62,8 +62,24 @@ export function EmojiVectorPicker({
   onClose: () => void;
 }) {
   const [tab, setTab] = useState<'emoji' | 'vector'>('emoji');
+  const rootRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const onOutside = (e: PointerEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        onClose();
+      }
+    };
+    const t = window.setTimeout(() => document.addEventListener('pointerdown', onOutside), 0);
+    return () => {
+      window.clearTimeout(t);
+      document.removeEventListener('pointerdown', onOutside);
+    };
+  }, [onClose]);
+
   return (
     <div
+      ref={rootRef}
       onClick={(e) => e.stopPropagation()}
       onMouseDown={(e) => e.preventDefault()}
       className="w-[300px] p-2 rounded-xl surface-elevated flex flex-col gap-2 z-50"

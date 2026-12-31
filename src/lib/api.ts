@@ -235,6 +235,24 @@ const serverApi = {
       userMessage: AiMessage;
       assistantMessage: AiMessage;
     }>('/api/ai/generate-deck', { method: 'POST', body: JSON.stringify(payload) }),
+  refineAiArtifact: (payload: {
+    mode: 'visual' | 'deck';
+    currentSpec: unknown;
+    instruction: string;
+    selectedModel?: string;
+    autoFreeOnly?: boolean;
+  }) =>
+    request<{
+      artifact: { kind: 'visual' | 'deck'; data: unknown };
+      modelName: string;
+      latencyMs: number;
+      modeUsed: 'ai' | 'instant';
+    }>('/api/ai/refine', { method: 'POST', body: JSON.stringify(payload) }),
+  generateVideoChapters: (payload: { item: MediaItem }) =>
+    request<{
+      chapters: Array<{ timestampSec: number; text: string }>;
+      source: 'description' | 'ai' | 'auto';
+    }>('/api/ai/chapters', { method: 'POST', body: JSON.stringify(payload) }),
 };
 
 type ApiShape = typeof serverApi;
@@ -243,7 +261,9 @@ type ApiShape = typeof serverApi;
 export const api: ApiShape = new Proxy(serverApi, {
   get(target, prop: keyof ApiShape) {
     const serverFn = target[prop] as (...args: unknown[]) => Promise<unknown>;
-    const localFn = localFallbackApi[prop] as (...args: unknown[]) => Promise<unknown>;
+    const localFn = (localFallbackApi as Record<string, unknown>)[prop as string] as
+      | ((...args: unknown[]) => Promise<unknown>)
+      | undefined;
     return async (...args: unknown[]) => {
       const mode = await detectBackend();
       if (mode === 'local' && typeof localFn === 'function') {

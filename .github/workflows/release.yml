@@ -29,7 +29,22 @@ jobs:
       - name: Build web bundle
         run: npm run build
 
+      - name: Check if release already has OTA assets
+        id: check_rel
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" --json assets -q '.assets[].name' 2>/dev/null | grep -q 'latest.yml'; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Release $TAG already contains OTA assets; skipping duplicate CI upload."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build Windows installer & publish OTA release
+        if: steps.check_rel.outputs.exists != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: npx electron-builder --win --x64 --publish always

@@ -31,14 +31,26 @@ export function isHtmlContent(raw: string): boolean {
 }
 
 /**
+ * Strips raw HTML comments (<!--comp-->, <!--for-->, <!--it-->, <!--if-->, etc.)
+ * AND HTML-escaped comments (&lt;!--comp--&gt;) left by ChatGPT/web rich clipboard copies!
+ */
+export function stripHtmlComments(raw: string): string {
+  if (!raw) return '';
+  return String(raw)
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/&lt;!--[\s\S]*?--&gt;/gi, '');
+}
+
+/**
  * Converts legacy inline tokens ([color:...], [font:...], **bold**, ==hl==, [label](url), etc.)
  * into clean WYSIWYG HTML so users NEVER see raw bracket tags when editing a block!
  */
 export function toEditorHtml(raw: string): string {
   if (!raw) return '';
-  if (isHtmlContent(raw)) return raw;
+  const cleaned = stripHtmlComments(raw);
+  if (isHtmlContent(cleaned)) return cleaned;
 
-  let html = escapeHtml(raw);
+  let html = escapeHtml(cleaned);
 
   // Nested/repeated [color:x]...[/color] and [font:x]...[/font]
   for (let pass = 0; pass < 4; pass += 1) {
@@ -82,30 +94,40 @@ export function toEditorHtml(raw: string): string {
 
 export function stripHtml(raw: string): string {
   if (!raw) return '';
-  if (!/<[a-z][\s\S]*>/i.test(raw)) {
-    return raw
+  const noComments = stripHtmlComments(raw);
+  if (!/<[a-z][\s\S]*>/i.test(noComments)) {
+    return noComments
       .replace(/\[color:[#a-z0-9]+\]|\[\/color\]/gi, '')
       .replace(/\[font:[a-z0-9_-]+\]|\[\/font\]/gi, '');
   }
-  return raw
+  return noComments
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<\/(?:td|th)>/gi, ' | ')
     .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/(?:div|p)>/gi, '\n')
+    .replace(/<\/(?:div|p|tr|li|h[1-6])>/gi, '\n')
     .replace(/<[^>]+>/g, '')
     .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
-    .replace(/&nbsp;/g, ' ');
+    .replace(/&nbsp;/g, ' ')
+    .replace(/\n{3,}/g, '\n\n');
 }
 
 export function sanitizeRichHtml(dirty: string): string {
   if (!dirty) return '';
+  const preCleaned = stripHtmlComments(dirty);
   const tpl = document.createElement('template');
-  tpl.innerHTML = dirty;
+  tpl.innerHTML = preCleaned;
   const ALLOWED = new Set(['SPAN', 'STRONG', 'B', 'EM', 'I', 'S', 'DEL', 'STRIKE', 'CODE', 'MARK', 'A', 'BR', 'U', 'FONT']);
 
   const walk = (node: Node) => {
     const children = Array.from(node.childNodes);
     for (const child of children) {
+      if (child.nodeType === Node.COMMENT_NODE) {
+        node.removeChild(child);
+        continue;
+      }
       if (child.nodeType === Node.ELEMENT_NODE) {
         const el = child as HTMLElement;
         if (!ALLOWED.has(el.tagName)) {
@@ -134,5 +156,5 @@ export function sanitizeRichHtml(dirty: string): string {
   };
 
   walk(tpl.content);
-  return tpl.innerHTML;
+  return stripHtmlComments(tpl.innerHTML);
 }

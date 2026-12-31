@@ -738,7 +738,7 @@ export function SettingsModal({
                   Windows App & OTA Updates
                 </span>
                 <span className="text-[11px] font-mono-ui text-[var(--ink-muted)]">
-                  v{desktopInfo?.version || '1.2.0'}
+                  v{desktopInfo?.version || '1.3.0'}
                 </span>
               </div>
               {updateState?.message ? (

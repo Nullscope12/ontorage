@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Sparkles } from 'lucide-react';
 
-const STORAGE_KEY = 'ontorage:ont-ai-bubble-pos-v3';
+const STORAGE_KEY = 'ontorage:ont-ai-bubble-pos-v4';
 const SIZE = 54;
 const MARGIN = 14;
 
@@ -38,6 +38,8 @@ export function OntAiBubble({ open, onToggle }: OntAiBubbleProps) {
     startY: number;
     origX: number;
     origY: number;
+    curX: number;
+    curY: number;
     moved: boolean;
   } | null>(null);
 
@@ -54,6 +56,8 @@ export function OntAiBubble({ open, onToggle }: OntAiBubbleProps) {
       startY: e.clientY,
       origX: pos.x,
       origY: pos.y,
+      curX: pos.x,
+      curY: pos.y,
       moved: false,
     };
     setDragging(true);
@@ -66,6 +70,8 @@ export function OntAiBubble({ open, onToggle }: OntAiBubbleProps) {
     const dy = e.clientY - d.startY;
     if (Math.hypot(dx, dy) > 5) d.moved = true;
     const next = clampPos(d.origX + dx, d.origY + dy);
+    d.curX = next.x;
+    d.curY = next.y;
     setPos(next);
   };
 
@@ -80,7 +86,7 @@ export function OntAiBubble({ open, onToggle }: OntAiBubbleProps) {
     }
     if (!d) return;
     if (d.moved) {
-      const next = clampPos(pos.x, pos.y);
+      const next = clampPos(d.curX, d.curY);
       setPos(next);
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(next));

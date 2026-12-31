@@ -58,6 +58,8 @@ export function MediaPlayerCard({
   extraActions,
 }: MediaPlayerCardProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const [activated, setActivated] = useState(!lite);
   const [videoSrcIndex, setVideoSrcIndex] = useState(0);
   const [videoError, setVideoError] = useState(false);
@@ -113,15 +115,39 @@ export function MediaPlayerCard({
     return () => window.removeEventListener('message', handler);
   }, [item.platform, mode]);
 
-  // Handle seek commands from clickable timestamps
+  // Handle seek commands from clickable timestamps (direct video, audio, YouTube & Vimeo iframes)
   useEffect(() => {
     if (!seekRequest) return;
     setActivated(true);
     if (videoRef.current) {
       videoRef.current.currentTime = seekRequest.sec;
       videoRef.current.play().catch(() => {});
+      return;
     }
-  }, [seekRequest]);
+    if (audioRef.current) {
+      audioRef.current.currentTime = seekRequest.sec;
+      audioRef.current.play().catch(() => {});
+      return;
+    }
+    const win = iframeRef.current?.contentWindow;
+    if (win) {
+      if (item.platform === 'youtube') {
+        try {
+          win.postMessage(JSON.stringify({ event: 'command', func: 'seekTo', args: [Math.floor(seekRequest.sec), true] }), '*');
+          win.postMessage(JSON.stringify({ event: 'command', func: 'playVideo', args: [] }), '*');
+        } catch {
+          // fallback handled by finalIframeSrc start param
+        }
+      } else if (item.platform === 'vimeo') {
+        try {
+          win.postMessage(JSON.stringify({ method: 'setCurrentTime', value: Math.floor(seekRequest.sec) }), '*');
+          win.postMessage(JSON.stringify({ method: 'play' }), '*');
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }, [seekRequest, item.platform]);
 
   // Build ordered video source list (direct vs proxy fallback)
   const activeAsset = item.mediaUrls[assetIdx];
@@ -200,11 +226,21 @@ export function MediaPlayerCard({
     settings.xEmbedTheme || settings.theme
   );
 
-  // Override YouTube start time if seekRequest arrived
-  const finalIframeSrc =
-    item.platform === 'youtube' && seekRequest && iframeSrc
-      ? `${iframeSrc}${iframeSrc.includes('?') ? '&' : '?'}start=${Math.floor(seekRequest.sec)}&autoplay=1`
-      : iframeSrc;
+  // Include enablejsapi=1 on YouTube and seek time param when jumping to a timestamp
+  const finalIframeSrc = (() => {
+    if (!iframeSrc) return iframeSrc;
+    if (item.platform === 'youtube') {
+      const sep = iframeSrc.includes('?') ? '&' : '?';
+      const base = iframeSrc.includes('enablejsapi=') ? iframeSrc : `${iframeSrc}${sep}enablejsapi=1`;
+      return seekRequest
+        ? `${base}&start=${Math.floor(seekRequest.sec)}&autoplay=1`
+        : base;
+    }
+    if (item.platform === 'vimeo' && seekRequest) {
+      return `${iframeSrc.split('#')[0]}#t=${Math.floor(seekRequest.sec)}s`;
+    }
+    return iframeSrc;
+  })();
 
   const canDirect =
     item.platform === 'x' ||
@@ -300,6 +336,7 @@ export function MediaPlayerCard({
         <div className="p-4 flex flex-col gap-2">
           <div className="text-sm font-medium text-[var(--ink)]">{item.title || 'Audio Clip'}</div>
           <audio
+            ref={audioRef}
             src={item.videoUrl}
             controls
             onTimeUpdate={(e) => onTimeUpdate?.(e.currentTarget.currentTime)}
@@ -442,7 +479,25 @@ export function MediaPlayerCard({
                   compact ? 'text-[12.5px] line-clamp-3' : 'text-[14px]'
                 }`}
               >
-                <RichPostText text={item.textContent} platform={item.platform} />
+                <RichPostText
+                  text={item.textContent}
+                  platform={item.platform}
+                  onTimestampClick={(sec) => {
+                    setActivated(true);
+                    if (videoRef.current) {
+                      videoRef.current.currentTime = sec;
+                      videoRef.current.play().catch(() => {});
+                    } else if (audioRef.current) {
+                      audioRef.current.currentTime = sec;
+                      audioRef.current.play().catch(() => {});
+                    } else if (iframeRef.current?.contentWindow && item.platform === 'youtube') {
+                      iframeRef.current.contentWindow.postMessage(
+                        JSON.stringify({ event: 'command', func: 'seekTo', args: [sec, true] }),
+                        '*'
+                      );
+                    }
+                  }}
+                />
               </p>
             ) : null}
           </div>
@@ -700,6 +755,7 @@ export function MediaPlayerCard({
           }`}
         >
           <iframe
+            ref={iframeRef}
             src={finalIframeSrc}
             title={item.title || 'Embedded video'}
             className="w-full h-full border-0"

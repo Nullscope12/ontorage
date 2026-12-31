@@ -7,6 +7,15 @@ interface RichPostTextProps {
   platform?: PlatformType;
   allowMarkdown?: boolean;
   className?: string;
+  onTimestampClick?: (sec: number) => void;
+}
+
+function parseTimestampSec(raw: string): number | null {
+  const parts = raw.split(':').map((n) => Number(n));
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
+  if (parts.length === 2 && parts[1] < 60) return parts[0] * 60 + parts[1];
+  if (parts.length === 3 && parts[1] < 60 && parts[2] < 60) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return null;
 }
 
 function isSafeHref(raw: string): boolean {
@@ -66,11 +75,12 @@ function splitTrailingPunctuation(url: string): [string, string] {
 function parsePlainWithLinks(
   text: string,
   platform: PlatformType | undefined,
-  keyPrefix: string
+  keyPrefix: string,
+  onTimestampClick?: (sec: number) => void
 ): React.ReactNode[] {
-  // Match URLs, t.co links, @mentions (including Bluesky handles), #hashtags, Reddit r/sub & u/user
+  // Match URLs, t.co links, @mentions (including Bluesky handles), #hashtags, Reddit r/sub & u/user, and clickable timestamps (e.g. 01:42 or 1:05:12)
   const tokenRe =
-    /(https?:\/\/[^\s<>]+|www\.[^\s<>]+|t\.co\/[A-Za-z0-9]+|(?<![A-Za-z0-9._%+-])@[A-Za-z0-9_][A-Za-z0-9_.-]*|(?<![A-Za-z0-9&])#[A-Za-z0-9_]+|(?<![A-Za-z0-9/])\br\/[A-Za-z0-9_]+|(?<![A-Za-z0-9/])\bu\/[A-Za-z0-9_-]+)/g;
+    /(https?:\/\/[^\s<>]+|www\.[^\s<>]+|t\.co\/[A-Za-z0-9]+|(?<![A-Za-z0-9._%+-])@[A-Za-z0-9_][A-Za-z0-9_.-]*|(?<![A-Za-z0-9&])#[A-Za-z0-9_]+|(?<![A-Za-z0-9/])\br\/[A-Za-z0-9_]+|(?<![A-Za-z0-9/])\bu\/[A-Za-z0-9_-]+|\b(?:\d{1,2}:)?[0-5]?\d:[0-5]\d\b)/g;
 
   const nodes: React.ReactNode[] = [];
   let lastIndex = 0;
@@ -167,6 +177,26 @@ function parsePlainWithLinks(
           {rawToken}
         </a>
       );
+    } else if (/^\d{1,2}:[0-5]\d(?::[0-5]\d)?$/.test(rawToken) && onTimestampClick) {
+      const sec = parseTimestampSec(rawToken);
+      if (sec !== null) {
+        nodes.push(
+          <button
+            key={`${keyPrefix}-ts-${idx}`}
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onTimestampClick(sec);
+            }}
+            title={`Jump video to ${rawToken}`}
+            className="inline-flex items-center px-1.5 py-0.5 mx-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] font-mono-ui text-[0.88em] tabular-nums hover:bg-[var(--accent)] hover:text-[var(--accent-ink)] transition-colors cursor-pointer align-baseline"
+          >
+            {rawToken}
+          </button>
+        );
+      } else {
+        nodes.push(rawToken);
+      }
     } else {
       nodes.push(rawToken);
     }
@@ -206,7 +236,8 @@ const FONT_CLASS_MAP: Record<string, string> = {
 function parseMarkdownInline(
   text: string,
   platform: PlatformType | undefined,
-  keyPrefix: string
+  keyPrefix: string,
+  onTimestampClick?: (sec: number) => void
 ): React.ReactNode[] {
   // Markdown inline tokens: [color:x]...[/color], [font:x]...[/font], [vec:key], [label](url), `code`, ==color:text==, **bold**, ~~strike~~, *italic*
   const mdRe =
@@ -223,7 +254,8 @@ function parseMarkdownInline(
         ...parsePlainWithLinks(
           text.slice(lastIndex, match.index),
           platform,
-          `${keyPrefix}-p-${idx}`
+          `${keyPrefix}-p-${idx}`,
+          onTimestampClick
         )
       );
     }
@@ -232,14 +264,14 @@ function parseMarkdownInline(
       const col = NAMED_COLORS[match[2].toLowerCase()] || (match[2].startsWith('#') ? match[2] : undefined);
       nodes.push(
         <span key={`${keyPrefix}-col-${idx}`} style={col ? { color: col } : undefined}>
-          {parseMarkdownInline(match[3], platform, `${keyPrefix}-ci-${idx}`)}
+          {parseMarkdownInline(match[3], platform, `${keyPrefix}-ci-${idx}`, onTimestampClick)}
         </span>
       );
     } else if (match[4] !== undefined && match[5] !== undefined) {
       const cls = FONT_CLASS_MAP[match[4].toLowerCase()] || '';
       nodes.push(
         <span key={`${keyPrefix}-fnt-${idx}`} className={cls}>
-          {parseMarkdownInline(match[5], platform, `${keyPrefix}-fi-${idx}`)}
+          {parseMarkdownInline(match[5], platform, `${keyPrefix}-fi-${idx}`, onTimestampClick)}
         </span>
       );
     } else if (match[6] !== undefined) {
@@ -294,25 +326,25 @@ function parseMarkdownInline(
           : 'ont-hl';
       nodes.push(
         <mark key={`${keyPrefix}-hl-${idx}`} className={cls}>
-          {parsePlainWithLinks(match[11], platform, `${keyPrefix}-hlp-${idx}`)}
+          {parsePlainWithLinks(match[11], platform, `${keyPrefix}-hlp-${idx}`, onTimestampClick)}
         </mark>
       );
     } else if (match[12] !== undefined) {
       nodes.push(
         <strong key={`${keyPrefix}-b-${idx}`} className="font-semibold text-[var(--ink)]">
-          {parsePlainWithLinks(match[12], platform, `${keyPrefix}-bp-${idx}`)}
+          {parsePlainWithLinks(match[12], platform, `${keyPrefix}-bp-${idx}`, onTimestampClick)}
         </strong>
       );
     } else if (match[13] !== undefined) {
       nodes.push(
         <del key={`${keyPrefix}-s-${idx}`} className="line-through text-[var(--ink-muted)]">
-          {parsePlainWithLinks(match[13], platform, `${keyPrefix}-sp-${idx}`)}
+          {parsePlainWithLinks(match[13], platform, `${keyPrefix}-sp-${idx}`, onTimestampClick)}
         </del>
       );
     } else if (match[14] !== undefined) {
       nodes.push(
         <em key={`${keyPrefix}-i-${idx}`} className="italic">
-          {parsePlainWithLinks(match[14], platform, `${keyPrefix}-ip-${idx}`)}
+          {parsePlainWithLinks(match[14], platform, `${keyPrefix}-ip-${idx}`, onTimestampClick)}
         </em>
       );
     } else {
@@ -324,7 +356,7 @@ function parseMarkdownInline(
   }
 
   if (lastIndex < text.length) {
-    nodes.push(...parsePlainWithLinks(text.slice(lastIndex), platform, `${keyPrefix}-end`));
+    nodes.push(...parsePlainWithLinks(text.slice(lastIndex), platform, `${keyPrefix}-end`, onTimestampClick));
   }
 
   return nodes;
@@ -335,11 +367,12 @@ export function RichPostText({
   platform,
   allowMarkdown = false,
   className = '',
+  onTimestampClick,
 }: RichPostTextProps) {
   if (!text) return null;
   const content = allowMarkdown
-    ? parseMarkdownInline(text, platform, 'md')
-    : parsePlainWithLinks(text, platform, 'ln');
+    ? parseMarkdownInline(text, platform, 'md', onTimestampClick)
+    : parsePlainWithLinks(text, platform, 'ln', onTimestampClick);
   return <span className={className}>{content}</span>;
 }
 

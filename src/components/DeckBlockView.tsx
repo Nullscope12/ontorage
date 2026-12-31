@@ -17,8 +17,12 @@ import {
   ArrowDown,
   Rows3,
   LayoutGrid,
+  Sparkles,
+  Loader2,
+  Send,
 } from 'lucide-react';
 import type { DeckSlide, DeckSpec, DeckThemeId, SlideLayout } from '../types';
+import { api } from '../lib/api';
 import { deckToMarkdown, exportDeckToPptx } from '../lib/exportPptx';
 import { VisualCanvasBlock } from './VisualCanvasBlock';
 import { OntSelect } from './OntSelect';
@@ -49,7 +53,42 @@ export function DeckBlockView({
   const [presentElapsed, setPresentElapsed] = useState(0);
   const [editing, setEditing] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [inserted, setInserted] = useState(false);
   const [gSlidesTip, setGSlidesTip] = useState(false);
+  const [refineText, setRefineText] = useState('');
+  const [refining, setRefining] = useState(false);
+  const [refineMsg, setRefineMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  const runRefine = async (instOverride?: string) => {
+    const inst = (instOverride ?? refineText).trim();
+    if (!inst || !onChange || refining) return;
+    setRefining(true);
+    setRefineMsg(null);
+    try {
+      const res = await api.refineAiArtifact({
+        mode: 'deck',
+        currentSpec: data,
+        instruction: inst,
+      });
+      if (res.artifact?.kind === 'deck' && res.artifact.data) {
+        onChange(res.artifact.data as DeckSpec);
+        setRefineText('');
+        setRefineMsg({ kind: 'ok', text: res.modeUsed === 'instant' ? 'Updated instantly' : `Refined via ${res.modelName}` });
+        window.setTimeout(() => setRefineMsg(null), 2200);
+      }
+    } catch (err) {
+      setRefineMsg({ kind: 'err', text: err instanceof Error ? err.message : 'Refine failed' });
+    } finally {
+      setRefining(false);
+    }
+  };
+
+  const triggerInsert = () => {
+    if (!onInsertIntoPage) return;
+    onInsertIntoPage(data);
+    setInserted(true);
+    window.setTimeout(() => setInserted(false), 1800);
+  };
 
   useEffect(() => {
     if (!presenting) {
@@ -416,8 +455,8 @@ export function DeckBlockView({
             <FileText className="w-3 h-3" />
           </button>
           {onInsertIntoPage ? (
-            <button type="button" onClick={() => onInsertIntoPage(data)} className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] border border-[var(--accent)]/50 text-[var(--accent)] bg-[var(--accent-soft)] cursor-pointer">
-              <FilePlus2 className="w-3 h-3" /> Insert
+            <button type="button" onClick={triggerInsert} className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] border border-[var(--accent)]/50 text-[var(--accent)] bg-[var(--accent-soft)] cursor-pointer">
+              <FilePlus2 className="w-3 h-3" /> {inserted ? 'Inserted' : 'Insert'}
             </button>
           ) : null}
           {onRemove ? (
@@ -552,6 +591,74 @@ export function DeckBlockView({
         ) : null}
       </div>
       )}
+
+      {/* In-Place Refine Bar for Slide Decks */}
+      {onChange ? (
+        <div className="print-hide px-3 py-2 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 flex flex-col gap-1.5">
+          <div className="flex items-center gap-1.5">
+            <Sparkles className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+            <input
+              type="text"
+              value={refineText}
+              onChange={(e) => setRefineText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  runRefine();
+                }
+              }}
+              placeholder="Refine deck in place… (e.g. make slides punchier, add a risks slide, switch to midnight theme)"
+              className="flex-1 input-field rounded-lg px-2.5 py-1 text-[11.5px] min-w-0"
+            />
+            <button
+              type="button"
+              disabled={refining || !refineText.trim()}
+              onClick={() => runRefine()}
+              className="px-2.5 py-1 rounded-lg text-[11px] btn-primary cursor-pointer disabled:opacity-45 shrink-0 inline-flex items-center gap-1"
+            >
+              {refining ? <Loader2 className="w-3 h-3 animate-spin" /> : <Send className="w-3 h-3" />}
+              Refine
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <div className="flex flex-wrap items-center gap-1">
+              {['Make more concise', 'Executive tone', 'Theme midnight', 'Add next steps slide'].map((chip) => (
+                <button
+                  key={chip}
+                  type="button"
+                  disabled={refining}
+                  onClick={() => runRefine(chip)}
+                  className="px-1.5 py-0.5 rounded-full text-[10px] border border-[var(--border-subtle)] text-[var(--ink-muted)] hover:text-[var(--accent)] hover:border-[var(--accent)]/50 cursor-pointer"
+                >
+                  {chip}
+                </button>
+              ))}
+            </div>
+            {refineMsg ? (
+              <span className={`text-[10.5px] font-medium ${refineMsg.kind === 'err' ? 'text-[var(--danger)]' : 'text-[var(--success)]'}`}>
+                {refineMsg.text}
+              </span>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Bottom Action Bar for reliable one-click Insert */}
+      {onInsertIntoPage ? (
+        <div className="print-hide px-3 py-2 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 flex items-center justify-between gap-2">
+          <span className="text-[11px] text-[var(--ink-muted)] truncate">
+            {slides.length} slide{slides.length === 1 ? '' : 's'} · ready to insert
+          </span>
+          <button
+            type="button"
+            onClick={triggerInsert}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] btn-primary cursor-pointer"
+          >
+            <FilePlus2 className="w-3.5 h-3.5" />
+            {inserted ? 'Inserted into Page!' : 'Insert Deck into Page'}
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }

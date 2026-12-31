@@ -107,6 +107,7 @@ export type BlockType =
   | 'h1'
   | 'h2'
   | 'h3'
+  | 'h4'
   | 'todo'
   | 'bullet'
   | 'numbered'
@@ -148,7 +149,8 @@ export type VisualType =
   | 'radar'
   | 'venn'
   | 'process_chevron'
-  | 'scorecard';
+  | 'scorecard'
+  | 'data_table';
 
 export type VisualPalette =
   | 'amber'
@@ -172,6 +174,11 @@ export interface VisualItem {
   icon?: string;
 }
 
+export interface VisualTableData {
+  headers: string[];
+  rows: string[][];
+}
+
 export interface VisualSpec {
   id: string;
   title: string;
@@ -181,6 +188,7 @@ export interface VisualSpec {
   axisLabels?: { x?: string; y?: string; top?: string; bottom?: string; left?: string; right?: string };
   unit?: string;
   items: VisualItem[];
+  tableData?: VisualTableData;
 }
 
 export type SlideLayout =
@@ -291,6 +299,10 @@ export interface ColumnData {
   text?: string;
 }
 
+export type TableColumnType = 'text' | 'number' | 'currency' | 'status' | 'date' | 'checkbox' | 'tag';
+export type TableAggregation = 'none' | 'sum' | 'avg' | 'min' | 'max' | 'count';
+export type TableViewMode = 'table' | 'board' | 'gallery';
+
 export interface BlockProps {
   checked?: boolean;
   open?: boolean;
@@ -300,7 +312,16 @@ export interface BlockProps {
   body?: string;
   icon?: string;
   color?: 'amber' | 'sky' | 'emerald' | 'rose' | 'neutral';
+  calloutStyle?: 'banner' | 'classic';
+  calloutTitle?: string;
+  calloutAccent?: string;
+  calloutBg?: string;
   language?: string;
+  codeTitle?: string;
+  codeBg?: string;
+  codeHeaderBg?: string;
+  codeAccent?: string;
+  codeTextColor?: string;
   mediaId?: string;
   width?: 'compact' | 'medium' | 'wide' | 'full';
   imageUrl?: string;
@@ -308,6 +329,22 @@ export interface BlockProps {
   view?: 'kanban' | 'list';
   rows?: string[][];
   hasHeader?: boolean;
+  tableStyle?: 'editorial' | 'grid';
+  tableHeaderBg?: string;
+  tableHeaderText?: string;
+  tableStripeBg?: string;
+  tableAccent?: string;
+  tableShowVertical?: boolean;
+  tableDbMode?: boolean;
+  tableViewMode?: TableViewMode;
+  tableColumnTypes?: Record<string, TableColumnType>;
+  tableAggregations?: Record<string, TableAggregation>;
+  tableSortCol?: number | null;
+  tableSortDir?: 'asc' | 'desc';
+  tableFilter?: string;
+  tableCurrencySymbol?: string;
+  cellHeadings?: Record<string, 'h1' | 'h2' | 'h3' | 'h4'>;
+  cellMono?: Record<string, boolean>;
   cols?: ColumnData[];
   bookmark?: BookmarkData;
   subpageId?: string;
@@ -563,7 +600,14 @@ export interface CanvasNode {
   fill?: boolean;
   strokeWidth?: number;
   dashed?: boolean;
+  borderStyle?: 'solid' | 'dashed' | 'dotted';
+  opacity?: number;
+  cornerRadius?: number;
   fontSize?: number;
+  fontWeight?: 'normal' | 'semibold' | 'bold';
+  textAlign?: 'left' | 'center' | 'right';
+  textColor?: string;
+  locked?: boolean;
   zIndex?: number;
   linkedHeadingId?: string | null;
   headingOffsetY?: number | null;
@@ -585,6 +629,8 @@ export interface CanvasEdge {
   arrowStart?: boolean;
   arrowEnd?: boolean;
   dashed?: boolean;
+  borderStyle?: 'solid' | 'dashed' | 'dotted';
+  opacity?: number;
   color: CanvasColor;
   strokeWidth?: number;
   label?: string;
@@ -597,6 +643,9 @@ export interface CanvasStroke {
   points: Array<[number, number]>;
   color: CanvasColor;
   width: number;
+  borderStyle?: 'solid' | 'dashed' | 'dotted';
+  opacity?: number;
+  zIndex?: number;
   linkedHeadingId?: string | null;
   headingOffsetY?: number | null;
 }
@@ -618,6 +667,9 @@ export interface CanvasVectorPath {
   fill?: boolean;
   strokeWidth: number;
   dashed?: boolean;
+  borderStyle?: 'solid' | 'dashed' | 'dotted';
+  opacity?: number;
+  zIndex?: number;
   linkedHeadingId?: string | null;
   headingOffsetY?: number | null;
 }

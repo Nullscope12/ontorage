@@ -11,8 +11,12 @@ import {
   Palette,
   LayoutGrid,
   Sparkles,
+  PenTool,
+  Loader2,
+  Send,
 } from 'lucide-react';
 import type { VisualItem, VisualPalette, VisualSpec, VisualType } from '../types';
+import { api } from '../lib/api';
 import { OntSelect } from './OntSelect';
 
 const PALETTES: Record<
@@ -131,6 +135,7 @@ const VISUAL_TYPE_OPTIONS: Array<{ id: VisualType; label: string; group: string 
   { id: 'line', label: 'Line / Area', group: 'Chart' },
   { id: 'donut', label: 'Donut Chart', group: 'Chart' },
   { id: 'kpi_grid', label: 'KPI Cards', group: 'Chart' },
+  { id: 'data_table', label: 'Full Table', group: 'Data' },
 ];
 
 const VISUAL_PRESETS: Array<{ id: string; label: string; apply: () => Partial<VisualSpec> }> = [
@@ -308,6 +313,22 @@ function wrapText(text: string, maxChars: number, maxLines = 2): string[] {
   return lines;
 }
 
+function formatCompactNum(val: number, unit = ''): string {
+  const abs = Math.abs(val);
+  const numStr =
+    abs >= 1_000_000
+      ? `${(val / 1_000_000).toFixed(abs % 1_000_000 === 0 ? 0 : 1)}M`
+      : abs >= 10_000
+      ? `${(val / 1_000).toFixed(abs % 1_000 === 0 ? 0 : 1)}K`
+      : Number.isInteger(val)
+      ? val.toLocaleString()
+      : val.toFixed(1);
+  if (unit === '₹' || unit === '$' || unit === '€' || unit === '£') {
+    return `${unit}${numStr}`;
+  }
+  return `${numStr}${unit}`;
+}
+
 function escapeXml(s: string) {
   return String(s || '')
     .replace(/&/g, '&amp;')
@@ -320,20 +341,75 @@ export function VisualCanvasBlock({
   compact = false,
   onChange,
   onInsertIntoPage,
+  onConvertToCanvas,
   onRemove,
 }: {
   data: VisualSpec;
   compact?: boolean;
   onChange?: (next: VisualSpec) => void;
   onInsertIntoPage?: (spec: VisualSpec) => void;
+  onConvertToCanvas?: (spec: VisualSpec) => void;
   onRemove?: () => void;
 }) {
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [editing, setEditing] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [inserted, setInserted] = useState(false);
+  const [showSourceTable, setShowSourceTable] = useState(false);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [refineText, setRefineText] = useState('');
+  const [refining, setRefining] = useState(false);
+  const [refineMsg, setRefineMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  const runRefine = async (instOverride?: string) => {
+    const inst = (instOverride ?? refineText).trim();
+    if (!inst || !onChange || refining) return;
+    setRefining(true);
+    setRefineMsg(null);
+    try {
+      const res = await api.refineAiArtifact({
+        mode: 'visual',
+        currentSpec: data,
+        instruction: inst,
+      });
+      if (res.artifact?.kind === 'visual' && res.artifact.data) {
+        onChange(res.artifact.data as VisualSpec);
+        setRefineText('');
+        setRefineMsg({ kind: 'ok', text: res.modeUsed === 'instant' ? 'Updated instantly' : `Refined via ${res.modelName}` });
+        window.setTimeout(() => setRefineMsg(null), 2200);
+      }
+    } catch (err) {
+      setRefineMsg({ kind: 'err', text: err instanceof Error ? err.message : 'Refine failed' });
+    } finally {
+      setRefining(false);
+    }
+  };
 
   const pal = PALETTES[data.palette] || PALETTES.amber;
+  const fullHeaders = data.tableData?.headers?.length
+    ? data.tableData.headers
+    : ['Item', 'Detail', `Value${data.unit ? ` (${data.unit})` : ''}`];
+  const fullRows = data.tableData?.rows?.length
+    ? data.tableData.rows
+    : data.items.map((it) => [it.label, it.detail || '', it.value !== undefined ? String(it.value) : '']);
+
+  const triggerInsert = () => {
+    if (!onInsertIntoPage) return;
+    onInsertIntoPage(data);
+    setInserted(true);
+    window.setTimeout(() => setInserted(false), 1800);
+  };
+
+  const handleDownloadCsv = () => {
+    const csvCell = (v: string) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const csv = [fullHeaders.map(csvCell).join(','), ...fullRows.map((r) => r.map(csvCell).join(','))].join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `${(data.title || 'table').replace(/[^a-z0-9_-]+/gi, '_')}.csv`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
   const W = 820;
   const H = useMemo(() => {
     if (data.type === 'infographic') return Math.max(430, 185 + Math.ceil(data.items.length / 2) * 102);
@@ -347,6 +423,7 @@ export function VisualCanvasBlock({
     if (data.type === 'mindmap') return 460;
     if (data.type === 'cycle') return 460;
     if (data.type === 'horizontal_bar') return Math.max(320, 120 + data.items.length * 46);
+    if (data.type === 'donut') return Math.max(410, 140 + data.items.length * 36);
     if (data.type === 'kpi_grid') return Math.max(280, 130 + Math.ceil(data.items.length / 3) * 124);
     if (data.type === 'comparison') return Math.max(340, 135 + Math.ceil(data.items.length / 2) * 74);
     return 410;
@@ -1052,42 +1129,69 @@ export function VisualCanvasBlock({
       );
     }
 
-    // 9. BAR CHART
+    // 9. BAR CHART (scales cleanly from 2 bars up to 50 rows without colliding!)
     if (data.type === 'bar') {
-      const plotH = innerH - 46;
+      const plotLeft = padX + 42;
+      const plotW = W - plotLeft - padX;
+      const dense = items.length > 12;
+      const plotH = innerH - (dense ? 66 : 46);
       const baseY = topY + plotH;
-      const bw = Math.min(72, (innerW - 40) / items.length - 16);
-      const step = innerW / items.length;
+      const hasPositive = items.some((it) => Number(it.value || 0) > 0);
+      const step = plotW / Math.max(1, items.length);
+      const bw = Math.min(72, Math.max(6, step * 0.68));
       return (
         <g>
           {[0, 0.25, 0.5, 0.75, 1].map((t) => {
             const gy = baseY - t * plotH;
             return (
               <g key={t}>
-                <line x1={padX + 20} y1={gy} x2={W - padX} y2={gy} stroke={pal.border} strokeDasharray={t > 0 ? '4 4' : undefined} />
-                <text x={padX + 12} y={gy + 4} textAnchor="end" fontSize="10" fill={pal.muted}>
-                  {Math.round(maxVal * t)}
+                <line x1={plotLeft} y1={gy} x2={W - padX} y2={gy} stroke={pal.border} strokeDasharray={t > 0 ? '4 4' : undefined} />
+                <text x={plotLeft - 10} y={gy + 4} textAnchor="end" fontSize="10.5" fill={pal.muted}>
+                  {formatCompactNum(Math.round(maxVal * t), data.unit)}
                 </text>
               </g>
             );
           })}
-          {items.map((it, i) => {
-            const val = Number(it.value || 0);
-            const h = (val / maxVal) * (plotH - 18);
-            const x = padX + i * step + step / 2 - bw / 2 + 10;
-            const acc = pal.accents[i % pal.accents.length];
-            return (
-              <g key={it.id} onMouseEnter={() => setHoverIdx(i)} onMouseLeave={() => setHoverIdx(null)}>
-                <rect x={x} y={baseY - h} width={bw} height={Math.max(4, h)} rx={8} fill={acc} opacity={hoverIdx === i ? 1 : 0.84} />
-                <text x={x + bw / 2} y={baseY - h - 8} textAnchor="middle" fontSize="11.5" fontWeight="700" fill={pal.ink}>
-                  {val}{data.unit || ''}
-                </text>
-                <text x={x + bw / 2} y={baseY + 20} textAnchor="middle" fontSize="11" fill={pal.muted}>
-                  {wrapText(it.label, 12, 1)[0]}
-                </text>
-              </g>
-            );
-          })}
+          {!hasPositive ? (
+            <text x={plotLeft + plotW / 2} y={topY + plotH / 2} textAnchor="middle" fontSize="12.5" fill={pal.muted}>
+              No numeric values in this data — click Edit to add numbers or switch to Infographic / Full Table
+            </text>
+          ) : (
+            items.map((it, i) => {
+              const val = Number(it.value || 0);
+              const h = val > 0 ? Math.max(4, (val / maxVal) * (plotH - 22)) : 2;
+              const x = plotLeft + i * step + step / 2 - bw / 2;
+              const cx = x + bw / 2;
+              const acc = pal.accents[i % pal.accents.length];
+              const lbl = wrapText(it.label, dense ? 10 : Math.max(9, Math.floor(step / 7.5)), 1)[0];
+              return (
+                <g key={it.id} onMouseEnter={() => setHoverIdx(i)} onMouseLeave={() => setHoverIdx(null)}>
+                  <rect x={x} y={baseY - h} width={bw} height={h} rx={dense ? 3 : 7} fill={acc} opacity={hoverIdx === i ? 1 : 0.88} />
+                  {(!dense || hoverIdx === i || items.length <= 24) ? (
+                    <text x={cx} y={baseY - h - 6} textAnchor="middle" fontSize={dense ? '8.5' : '11'} fontWeight="700" fill={pal.ink}>
+                      {formatCompactNum(val, data.unit)}
+                    </text>
+                  ) : null}
+                  {dense ? (
+                    <text
+                      x={cx}
+                      y={baseY + 12}
+                      textAnchor="end"
+                      fontSize="9"
+                      fill={pal.muted}
+                      transform={`rotate(-35 ${cx} ${baseY + 12})`}
+                    >
+                      {lbl}
+                    </text>
+                  ) : (
+                    <text x={cx} y={baseY + 20} textAnchor="middle" fontSize="10.8" fill={pal.muted}>
+                      {lbl}
+                    </text>
+                  )}
+                </g>
+              );
+            })
+          )}
         </g>
       );
     }
@@ -1095,24 +1199,33 @@ export function VisualCanvasBlock({
     // 10. HORIZONTAL RANKED BARS
     if (data.type === 'horizontal_bar') {
       const sorted = [...items].sort((a, b) => Number(b.value || 0) - Number(a.value || 0));
-      const rowH = Math.min(44, innerH / sorted.length);
+      const rowH = Math.min(44, innerH / Math.max(1, sorted.length));
+      const hasPositive = sorted.some((it) => Number(it.value || 0) > 0);
+      const labelW = 152;
+      const barMax = innerW - labelW - 104;
+      if (!hasPositive) {
+        return (
+          <text x={W / 2} y={topY + innerH / 2} textAnchor="middle" fontSize="12.5" fill={pal.muted}>
+            No numeric values in this data — click Edit to add numbers or switch to Infographic / Flowchart
+          </text>
+        );
+      }
       return (
         <g>
           {sorted.map((it, i) => {
             const val = Number(it.value || 0);
-            const barMax = innerW - 210;
-            const w = Math.max(8, (val / maxVal) * barMax);
+            const w = val > 0 ? Math.max(8, (val / maxVal) * barMax) : 2;
             const y = topY + i * rowH + 8;
             const acc = pal.accents[i % pal.accents.length];
             return (
               <g key={it.id}>
-                <text x={padX + 135} y={y + 18} textAnchor="end" fontSize="12" fontWeight="600" fill={pal.ink}>
-                  {wrapText(it.label, 18, 1)[0]}
+                <text x={padX + labelW - 12} y={y + 18} textAnchor="end" fontSize="12" fontWeight="600" fill={pal.ink}>
+                  {wrapText(it.label, 20, 1)[0]}
                 </text>
-                <rect x={padX + 150} y={y + 4} width={barMax} height={22} rx={7} fill={pal.surface} />
-                <rect x={padX + 150} y={y + 4} width={w} height={22} rx={7} fill={acc} opacity={0.88} />
-                <text x={padX + 158 + w} y={y + 19} fontSize="11.5" fontWeight="700" fill={pal.ink}>
-                  {val}{data.unit || ''}
+                <rect x={padX + labelW} y={y + 4} width={barMax} height={22} rx={7} fill={pal.surface} />
+                <rect x={padX + labelW} y={y + 4} width={w} height={22} rx={7} fill={acc} opacity={0.9} />
+                <text x={padX + labelW + barMax + 12} y={y + 19} fontSize="11.5" fontWeight="700" fill={pal.ink}>
+                  {formatCompactNum(val, data.unit)}
                 </text>
               </g>
             );
@@ -1123,11 +1236,13 @@ export function VisualCanvasBlock({
 
     // 11. LINE / AREA CHART
     if (data.type === 'line') {
+      const plotLeft = padX + 42;
+      const plotW = W - plotLeft - padX;
       const plotH = innerH - 46;
       const baseY = topY + plotH;
-      const step = items.length > 1 ? (innerW - 50) / (items.length - 1) : 0;
+      const step = items.length > 1 ? (plotW - 44) / (items.length - 1) : 0;
       const pts = items.map((it, i) => ({
-        x: padX + 35 + i * step,
+        x: plotLeft + 22 + i * step,
         y: baseY - (Number(it.value || 0) / maxVal) * (plotH - 22),
         it,
       }));
@@ -1143,17 +1258,22 @@ export function VisualCanvasBlock({
             </linearGradient>
           </defs>
           {[0, 0.5, 1].map((t) => (
-            <line key={t} x1={padX + 20} y1={baseY - t * plotH} x2={W - padX} y2={baseY - t * plotH} stroke={pal.border} strokeDasharray={t > 0 ? '4 4' : undefined} />
+            <g key={t}>
+              <line x1={plotLeft} y1={baseY - t * plotH} x2={W - padX} y2={baseY - t * plotH} stroke={pal.border} strokeDasharray={t > 0 ? '4 4' : undefined} />
+              <text x={plotLeft - 10} y={baseY - t * plotH + 4} textAnchor="end" fontSize="10.5" fill={pal.muted}>
+                {formatCompactNum(Math.round(maxVal * t), data.unit)}
+              </text>
+            </g>
           ))}
           <path d={areaD} fill={`url(#area-${data.id})`} />
           <path d={lineD} fill="none" stroke={acc} strokeWidth="3.2" strokeLinejoin="round" strokeLinecap="round" />
-          {pts.map((p, i) => (
+          {pts.map((p) => (
             <g key={p.it.id}>
               <circle cx={p.x} cy={p.y} r={6} fill={pal.bg} stroke={acc} strokeWidth="3" />
-              <text x={p.x} y={p.y - 12} textAnchor="middle" fontSize="11.5" fontWeight="700" fill={pal.ink}>
-                {p.it.value ?? 0}{data.unit || ''}
+              <text x={p.x} y={p.y - 12} textAnchor="middle" fontSize="11" fontWeight="700" fill={pal.ink}>
+                {formatCompactNum(Number(p.it.value ?? 0), data.unit)}
               </text>
-              <text x={p.x} y={baseY + 20} textAnchor="middle" fontSize="11" fill={pal.muted}>
+              <text x={p.x} y={baseY + 20} textAnchor="middle" fontSize="10.8" fill={pal.muted}>
                 {wrapText(p.it.label, 12, 1)[0]}
               </text>
             </g>
@@ -1164,8 +1284,16 @@ export function VisualCanvasBlock({
 
     // 12. DONUT CHART
     if (data.type === 'donut') {
-      const total = Math.max(1, items.reduce((s, it) => s + Math.max(0, Number(it.value || 1)), 0));
-      const cx = 250;
+      const hasPositive = items.some((it) => Number(it.value || 0) > 0);
+      if (!hasPositive) {
+        return (
+          <text x={W / 2} y={topY + innerH / 2} textAnchor="middle" fontSize="12.5" fill={pal.muted}>
+            No numeric values in this data — click Edit to add numbers or switch to Infographic / Flowchart
+          </text>
+        );
+      }
+      const total = Math.max(1, items.reduce((s, it) => s + Math.max(0, Number(it.value || 0)), 0));
+      const cx = 235;
       const cy = topY + innerH / 2;
       const r = 104;
       const circ = 2 * Math.PI * r;
@@ -1173,14 +1301,14 @@ export function VisualCanvasBlock({
       return (
         <g>
           {items.map((it, i) => {
-            const v = Math.max(0, Number(it.value || 1));
+            const v = Math.max(0, Number(it.value || 0));
             const frac = v / total;
             const seg = frac * circ;
             const dash = `${seg} ${circ - seg}`;
             const curOffset = -offset;
             offset += seg;
             const acc = pal.accents[i % pal.accents.length];
-            const ly = topY + 34 + i * 36;
+            const ly = topY + 24 + i * 32;
             return (
               <g key={it.id}>
                 <circle
@@ -1196,18 +1324,18 @@ export function VisualCanvasBlock({
                   onMouseEnter={() => setHoverIdx(i)}
                   onMouseLeave={() => setHoverIdx(null)}
                 />
-                <rect x={445} y={ly} width={14} height={14} rx={4} fill={acc} />
-                <text x={468} y={ly + 11.5} fontSize="13" fontWeight="600" fill={pal.ink}>
-                  {wrapText(it.label, 22, 1)[0]}
+                <rect x={425} y={ly} width={14} height={14} rx={4} fill={acc} />
+                <text x={448} y={ly + 11.5} fontSize="12.5" fontWeight="600" fill={pal.ink}>
+                  {wrapText(it.label, 20, 1)[0]}
                 </text>
-                <text x={W - 44} y={ly + 11.5} textAnchor="end" fontSize="12.5" fontWeight="700" fill={acc}>
-                  {Math.round(frac * 100)}% ({v}{data.unit || ''})
+                <text x={W - 40} y={ly + 11.5} textAnchor="end" fontSize="12" fontWeight="700" fill={acc}>
+                  {Math.round(frac * 100)}% ({formatCompactNum(v, data.unit)})
                 </text>
               </g>
             );
           })}
-          <text x={cx} y={cy - 4} textAnchor="middle" fontSize="24" fontWeight="750" fill={pal.ink}>
-            {Math.round(total)}{data.unit || ''}
+          <text x={cx} y={cy - 4} textAnchor="middle" fontSize="22" fontWeight="750" fill={pal.ink}>
+            {formatCompactNum(Math.round(total), data.unit)}
           </text>
           <text x={cx} y={cy + 16} textAnchor="middle" fontSize="11" fill={pal.muted}>
             Total
@@ -1332,13 +1460,24 @@ export function VisualCanvasBlock({
           <button type="button" onClick={handleCopySvg} title="Copy raw SVG XML" className="p-1 rounded-md border border-[var(--border-subtle)] text-[var(--ink-secondary)] hover:text-[var(--ink)] cursor-pointer">
             {copied ? <Check className="w-3 h-3 text-[var(--success)]" /> : <Copy className="w-3 h-3" />}
           </button>
+          {onConvertToCanvas ? (
+            <button
+              type="button"
+              onClick={() => onConvertToCanvas(data)}
+              title="Convert this visual into editable Free Write vector shapes & arrows"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] border border-[var(--border-strong)] text-[var(--ink-secondary)] hover:text-[var(--accent)] hover:border-[var(--accent)]/60 cursor-pointer"
+            >
+              <PenTool className="w-3 h-3" /> Shapes
+            </button>
+          ) : null}
           {onInsertIntoPage ? (
             <button
               type="button"
-              onClick={() => onInsertIntoPage(data)}
+              onClick={triggerInsert}
               className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] btn-primary cursor-pointer"
             >
-              <FilePlus2 className="w-3 h-3" /> Insert
+              {inserted ? <Check className="w-3 h-3" /> : <FilePlus2 className="w-3 h-3" />}
+              {inserted ? 'Inserted' : 'Insert'}
             </button>
           ) : null}
           {onRemove ? (
@@ -1352,7 +1491,7 @@ export function VisualCanvasBlock({
       {/* Quick Layout Morph Pill Strip (Napkin-style instant visual switch) */}
       {onChange && !compact ? (
         <div className="print-hide px-3 py-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 flex items-center gap-1 overflow-x-auto">
-          {(['infographic', 'flowchart', 'process_chevron', 'roadmap', 'timeline', 'mindmap', 'swot', 'venn', 'funnel', 'radar', 'scorecard', 'bar', 'line', 'donut', 'kpi_grid'] as VisualType[]).map((vt) => (
+          {(['infographic', 'data_table', 'flowchart', 'process_chevron', 'roadmap', 'timeline', 'mindmap', 'swot', 'venn', 'funnel', 'radar', 'scorecard', 'bar', 'horizontal_bar', 'line', 'donut', 'kpi_grid'] as VisualType[]).map((vt) => (
             <button
               key={vt}
               type="button"
@@ -1363,13 +1502,58 @@ export function VisualCanvasBlock({
                   : 'border-transparent text-[var(--ink-muted)] hover:text-[var(--ink)] hover:bg-[var(--bg-hover)]'
               }`}
             >
-              {vt === 'kpi_grid' ? 'KPI' : vt.replace('_', ' ')}
+              {vt === 'kpi_grid' ? 'KPI' : vt === 'data_table' ? 'full table' : vt.replace('_', ' ')}
             </button>
           ))}
         </div>
       ) : null}
 
-      {/* Rendered Crisp Vector SVG */}
+      {/* Full Data Table View (shows ALL rows & ALL columns with zero truncation) OR Crisp Vector SVG */}
+      {data.type === 'data_table' ? (
+        <div className="w-full p-4" style={{ backgroundColor: pal.bg }}>
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div>
+              <div className="text-[17px] font-bold" style={{ color: pal.ink }}>{data.title}</div>
+              <div className="text-[11.5px]" style={{ color: pal.muted }}>
+                {fullRows.length} row{fullRows.length === 1 ? '' : 's'} × {fullHeaders.length} column{fullHeaders.length === 1 ? '' : 's'}
+                {data.subtitle && !data.subtitle.includes('rows ×') ? ` · ${data.subtitle}` : ''}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleDownloadCsv}
+              className="print-hide inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] border cursor-pointer"
+              style={{ borderColor: pal.border, color: pal.ink, backgroundColor: pal.surface }}
+            >
+              <Download className="w-3 h-3" /> CSV
+            </button>
+          </div>
+          <div className="overflow-auto max-h-[520px] rounded-xl border" style={{ borderColor: pal.border }}>
+            <table className="w-full border-collapse text-[12px]">
+              <thead className="sticky top-0 z-10">
+                <tr style={{ backgroundColor: pal.surface, borderBottom: `2px solid ${pal.accents[0]}` }}>
+                  {fullHeaders.map((h, hi) => (
+                    <th key={hi} className="px-3 py-2 text-left font-mono-ui text-[10.5px] uppercase tracking-wider whitespace-nowrap" style={{ color: pal.accents[0] }}>
+                      {h}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {fullRows.map((row, ri) => (
+                  <tr key={ri} style={{ backgroundColor: ri % 2 === 1 ? pal.surface : 'transparent', borderBottom: `1px solid ${pal.border}` }}>
+                    {fullHeaders.map((_, ci) => (
+                      <td key={ci} className="px-3 py-2 whitespace-nowrap" style={{ color: ci === 0 ? pal.ink : pal.muted, fontWeight: ci === 0 ? 600 : 400 }}>
+                        {row[ci] ?? ''}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : (
       <div className="w-full overflow-x-auto" style={{ backgroundColor: pal.bg }}>
         <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} className="w-full h-auto block font-sans">
           <defs>
@@ -1394,6 +1578,143 @@ export function VisualCanvasBlock({
           {renderGraphic()}
         </svg>
       </div>
+      )}
+
+      {/* Expandable Full Source Data Drawer when chart originated from a multi-column / large table */}
+      {data.type !== 'data_table' && data.tableData && data.tableData.rows.length > 0 ? (
+        <div className="print-hide border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60">
+          <div className="px-3 py-1.5 flex items-center justify-between gap-2 text-[11px] text-[var(--ink-secondary)]">
+            <span>
+              Source table preserved: <strong>{data.tableData.rows.length} rows × {data.tableData.headers.length} columns</strong>
+            </span>
+            <div className="flex items-center gap-2">
+              <button type="button" onClick={handleDownloadCsv} className="text-[11px] hover:text-[var(--ink)] cursor-pointer">
+                CSV
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowSourceTable((v) => !v)}
+                className="text-[11px] text-[var(--accent)] font-medium hover:underline cursor-pointer"
+              >
+                {showSourceTable ? 'Hide table' : 'View all rows'}
+              </button>
+            </div>
+          </div>
+          {showSourceTable ? (
+            <div className="px-3 pb-3 overflow-auto max-h-[260px]">
+              <table className="w-full border-collapse text-[11px] rounded-lg overflow-hidden border border-[var(--border-subtle)]">
+                <thead className="sticky top-0 bg-[var(--bg-elevated)]">
+                  <tr>
+                    {data.tableData.headers.map((h, hi) => (
+                      <th key={hi} className="px-2 py-1.5 text-left font-mono-ui text-[10px] uppercase text-[var(--accent)] border-b border-[var(--border-subtle)] whitespace-nowrap">
+                        {h}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.tableData.rows.map((row, ri) => (
+                    <tr key={ri} className={ri % 2 === 1 ? 'bg-[var(--bg-surface)]/70' : ''}>
+                      {data.tableData!.headers.map((_, ci) => (
+                        <td key={ci} className="px-2 py-1 border-b border-[var(--border-subtle)] text-[var(--ink-secondary)] whitespace-nowrap">
+                          {row[ci] ?? ''}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* In-Place Refine Bar (instant sort/top-N/layout/palette + full AI natural-language edits) */}
+      {onChange ? (
+        <div className="print-hide px-3 py-2 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 flex flex-col gap-1.5">
+          <div className="flex items-center gap-1.5">
+            <Sparkles className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+            <input
+              type="text"
+              value={refineText}
+              onChange={(e) => setRefineText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  runRefine();
+                }
+              }}
+              placeholder="Refine in place… (e.g. sort descending, top 5, group by dept, switch to horizontal bar)"
+              className="flex-1 input-field rounded-lg px-2.5 py-1 text-[11.5px] min-w-0"
+            />
+            <button
+              type="button"
+              disabled={refining || !refineText.trim()}
+              onClick={() => runRefine()}
+              className="px-2.5 py-1 rounded-lg text-[11px] btn-primary cursor-pointer disabled:opacity-45 shrink-0 inline-flex items-center gap-1"
+            >
+              {refining ? <Loader2 className="w-3 h-3 animate-spin" /> : <Send className="w-3 h-3" />}
+              Refine
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <div className="flex flex-wrap items-center gap-1">
+              {['Sort descending', 'Top 5', 'Full table', 'Show all rows'].map((chip) => (
+                <button
+                  key={chip}
+                  type="button"
+                  disabled={refining}
+                  onClick={() => runRefine(chip)}
+                  className="px-1.5 py-0.5 rounded-full text-[10px] border border-[var(--border-subtle)] text-[var(--ink-muted)] hover:text-[var(--accent)] hover:border-[var(--accent)]/50 cursor-pointer"
+                >
+                  {chip}
+                </button>
+              ))}
+            </div>
+            {refineMsg ? (
+              <span className={`text-[10.5px] font-medium ${refineMsg.kind === 'err' ? 'text-[var(--danger)]' : 'text-[var(--success)]'}`}>
+                {refineMsg.text}
+              </span>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Bottom Action Bar so Insert & Edit as Shapes are always unmistakable right beneath the prepared chart */}
+      {(onInsertIntoPage || onConvertToCanvas) ? (
+        <div className="print-hide px-3 py-2 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11px] text-[var(--ink-muted)] truncate">
+            {fullRows.length} {data.tableData ? 'rows preserved' : 'items'} · ready to edit or insert
+          </span>
+          <div className="flex items-center gap-1.5">
+            {onConvertToCanvas ? (
+              <button
+                type="button"
+                onClick={() => onConvertToCanvas(data)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11.5px] border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--ink)] hover:border-[var(--accent)] hover:text-[var(--accent)] cursor-pointer"
+                title="Drop editable Free Write vector shapes & arrows onto your canvas"
+              >
+                <PenTool className="w-3.5 h-3.5 text-[var(--accent)]" />
+                Edit as Shapes
+              </button>
+            ) : null}
+            {onInsertIntoPage ? (
+              <button
+                type="button"
+                onClick={triggerInsert}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] cursor-pointer transition-colors ${
+                  inserted
+                    ? 'bg-emerald-500/20 border border-emerald-500/40 text-[var(--success)] font-semibold'
+                    : 'btn-primary'
+                }`}
+              >
+                {inserted ? <Check className="w-3.5 h-3.5" /> : <FilePlus2 className="w-3.5 h-3.5" />}
+                {inserted ? 'Inserted into Page!' : 'Insert into Page'}
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
 
       {/* Inline Data Editor */}
       {editing && onChange ? (

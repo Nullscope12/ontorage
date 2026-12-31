@@ -165,6 +165,7 @@ export function ColorSpectrumPicker({
         ? createPortal(
             <div
               ref={popRef}
+              data-color-spectrum-portal="true"
               onMouseDown={(e) => {
                 if ((e.target as HTMLElement).tagName !== 'INPUT') {
                   e.preventDefault();

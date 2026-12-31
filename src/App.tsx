@@ -19,6 +19,7 @@ import { api } from './lib/api';
 import { getFontCssFamily } from './lib/fonts';
 import { makeId } from './lib/platforms';
 import { THEMES, applyThemeWithRipple, isLightTheme } from './lib/themes';
+import { convertVisualToCanvas } from './lib/artifactToCanvas';
 import { markdownToPageBlocks } from './lib/markdownToBlocks';
 import { Sidebar } from './components/Sidebar';
 import { CommandPalette } from './components/CommandPalette';
@@ -612,21 +613,68 @@ export default function App() {
   );
 
   const handleInsertArtifactIntoPage = async (kind: 'visual' | 'deck', data: unknown) => {
-    if (!activePage) return;
-    const detail = await api.getPage(activePage.id);
+    const label = kind === 'deck' ? 'Slide Deck' : 'Visual Diagram';
+    // Fast live path: insert directly into mounted PageEditorView without losing unsaved edits or resetting scroll!
+    if (route.view === 'page' && activePage && editorActionsRef.current?.insertArtifactBlock) {
+      editorActionsRef.current.insertArtifactBlock(
+        kind,
+        data as Parameters<NonNullable<PageEditorActions['insertArtifactBlock']>>[1]
+      );
+      notify(`Inserted ${label} into "${activePage.title}"`);
+      return;
+    }
+
+    // Fallback when user is on Home / Planner / Media Vault or no editor is mounted yet
+    let targetPageId = activePage?.id || pages[0]?.id || null;
+    if (!targetPageId) {
+      const created = await api.createPage({ title: kind === 'deck' ? 'Presentation Notes' : 'Visual Notes', parentId: null });
+      targetPageId = created.id;
+      setAllPages((prev) => [...prev, created]);
+    }
+    const detail = await api.getPage(targetPageId);
     const newBlock: PageBlock = {
       id: makeId('blk'),
-      pageId: activePage.id,
+      pageId: targetPageId,
       type: kind,
       content: '',
-      props: kind === 'visual' ? { visualData: data as PageBlock['props']['visualData'] } : { deckData: data as PageBlock['props']['deckData'] },
+      props:
+        kind === 'visual'
+          ? { visualData: data as PageBlock['props']['visualData'] }
+          : { deckData: data as PageBlock['props']['deckData'] },
       sortOrder: (detail.blocks || []).length,
     };
     const nextBlocks = [...(detail.blocks || []), newBlock];
-    const updated = await api.saveBlocks(activePage.id, nextBlocks);
+    const updated = await api.saveBlocks(targetPageId, nextBlocks);
     setActivePage(updated);
+    setRoute({ view: 'page', pageId: targetPageId });
     setPageSyncVersion((v) => v + 1);
-    notify(`Inserted ${kind === 'deck' ? 'Slide Deck' : 'Visual Diagram'} into "${detail.title}"`);
+    notify(`Inserted ${label} into "${detail.title}"`);
+  };
+
+  const handleConvertVisualToCanvas = async (spec: unknown) => {
+    const visual = spec as Parameters<typeof convertVisualToCanvas>[0];
+    if (route.view === 'page' && activePage && editorActionsRef.current?.convertVisualToCanvas) {
+      editorActionsRef.current.convertVisualToCanvas(visual);
+      notify(`Converted "${visual.title}" into editable Free Write shapes`);
+      return;
+    }
+
+    let targetPageId = activePage?.id || pages[0]?.id || null;
+    if (!targetPageId) {
+      const created = await api.createPage({ title: visual.title || 'Canvas Diagram', parentId: null });
+      targetPageId = created.id;
+      setAllPages((prev) => [...prev, created]);
+    }
+    const cur = await api.getPageCanvas(targetPageId).catch(() => ({ nodes: [], edges: [], strokes: [], paths: [], showDotGrid: true }));
+    const converted = convertVisualToCanvas(visual, 80, 120);
+    await api.savePageCanvas(targetPageId, {
+      ...cur,
+      nodes: [...(cur.nodes || []), ...converted.nodes],
+      edges: [...(cur.edges || []), ...converted.edges],
+    });
+    setRoute({ view: 'page', pageId: targetPageId });
+    setCanvasSyncVersion((v) => v + 1);
+    notify(`Added ${converted.nodes.length} shapes to Free Write canvas`);
   };
 
   const handleSaveSettings = async (patch: Partial<WorkspaceSettings>) => {
@@ -804,6 +852,7 @@ export default function App() {
         onUpdateSettings={handleSaveSettings}
         onInsertMarkdownIntoPage={handleInsertMarkdownIntoPage}
         onInsertArtifactIntoPage={handleInsertArtifactIntoPage}
+        onConvertVisualToCanvas={handleConvertVisualToCanvas}
         onExecuteActions={handleExecuteAiActions}
         onOpenSettings={() => setSettingsOpen(true)}
       />

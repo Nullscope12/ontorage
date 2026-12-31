@@ -8,8 +8,11 @@ import {
   FilePlus2,
   Tag,
   FolderOpen,
+  Sparkles,
+  Loader2,
 } from 'lucide-react';
 import type { MediaItem, MediaStatus, PageMeta, WorkspaceSettings } from '../types';
+import { api } from '../lib/api';
 import {
   MEDIA_STATUS_META,
   MEDIA_STATUS_ORDER,
@@ -50,6 +53,44 @@ export function TheatreModal({
   const [titleDraft, setTitleDraft] = useState(item.title);
   const [targetPageId, setTargetPageId] = useState(pages[0]?.id || '');
   const [insertedToast, setInsertedToast] = useState(false);
+  const [genChaptersBusy, setGenChaptersBusy] = useState(false);
+  const [chaptersMsg, setChaptersMsg] = useState('');
+
+  const handleAutoChapters = async () => {
+    if (genChaptersBusy) return;
+    setGenChaptersBusy(true);
+    setChaptersMsg('');
+    try {
+      const res = await api.generateVideoChapters({ item });
+      const existing = item.notes || [];
+      const seen = new Set(existing.map((n) => `${n.timestampSec ?? ''}:${n.text.toLowerCase()}`));
+      const added = res.chapters
+        .filter((c) => !seen.has(`${c.timestampSec}:${c.text.toLowerCase()}`))
+        .map((c) => ({
+          id: makeId('note'),
+          timestampSec: c.timestampSec,
+          text: c.text,
+          createdAt: new Date().toISOString(),
+        }));
+      if (added.length) {
+        const merged = [...existing, ...added].sort((a, b) => {
+          if (a.timestampSec == null && b.timestampSec == null) return 0;
+          if (a.timestampSec == null) return 1;
+          if (b.timestampSec == null) return -1;
+          return a.timestampSec - b.timestampSec;
+        });
+        await onUpdate(item.id, { notes: merged });
+        setChaptersMsg(`Added ${added.length} ${res.source === 'description' ? 'parsed' : res.source === 'ai' ? 'AI' : 'auto'} chapters`);
+      } else {
+        setChaptersMsg('Chapters already up to date');
+      }
+      setTimeout(() => setChaptersMsg(''), 2600);
+    } catch (err) {
+      setChaptersMsg(err instanceof Error ? err.message : 'Failed to build chapters');
+    } finally {
+      setGenChaptersBusy(false);
+    }
+  };
 
   useEffect(() => {
     setTitleDraft(item.title);
@@ -67,9 +108,12 @@ export function TheatreModal({
     e.preventDefault();
     const text = noteText.trim();
     if (!text) return;
+    const canPin = Boolean(
+      item.videoUrl || item.platform === 'youtube' || item.platform === 'vimeo' || item.platform === 'loom'
+    );
     const newNote = {
       id: makeId('note'),
-      timestampSec: pinTimestamp && item.videoUrl ? Math.floor(currentTime) : null,
+      timestampSec: pinTimestamp && (item.videoUrl || (canPin && currentTime > 0)) ? Math.floor(currentTime) : null,
       text,
       createdAt: new Date().toISOString(),
     };
@@ -205,18 +249,35 @@ export function TheatreModal({
 
         {/* Right: Metadata & Timestamp Notes */}
         <div className="w-full lg:w-[360px] shrink-0 border-t lg:border-t-0 lg:border-l border-[var(--border-subtle)] bg-[var(--bg-sidebar)] flex flex-col max-h-[45vh] lg:max-h-[92vh]">
-          <div className="px-4 py-3 border-b border-[var(--border-subtle)] flex items-center justify-between">
+          <div className="px-4 py-3 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2">
             <span className="text-[12.5px] font-semibold text-[var(--ink)]">
               Details & Timestamp Notes
             </span>
-            <button
-              type="button"
-              onClick={onClose}
-              className="p-1 rounded-md btn-ghost cursor-pointer hidden lg:inline-flex"
-            >
-              <X className="w-4 h-4" />
-            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={genChaptersBusy}
+                onClick={handleAutoChapters}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10.5px] font-medium border border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent)] hover:brightness-110 cursor-pointer disabled:opacity-50"
+                title="Parse description timestamps or auto-generate AI chapters"
+              >
+                {genChaptersBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+                Chapters
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                className="p-1 rounded-md btn-ghost cursor-pointer hidden lg:inline-flex"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
           </div>
+          {chaptersMsg ? (
+            <div className="px-4 py-1.5 bg-[var(--accent-soft)]/50 text-[11px] text-[var(--accent)] font-medium border-b border-[var(--border-subtle)]">
+              {chaptersMsg}
+            </div>
+          ) : null}
 
           <div className="p-4 flex flex-col gap-3 border-b border-[var(--border-subtle)]">
             <div className="grid grid-cols-2 gap-2">
@@ -312,7 +373,12 @@ export function TheatreModal({
                     </button>
                   ) : null}
                   <p className="text-[12.5px] text-[var(--ink)] m-0 flex-1 leading-snug whitespace-pre-wrap">
-                    <RichPostText text={n.text} platform={item.platform} allowMarkdown />
+                    <RichPostText
+                      text={n.text}
+                      platform={item.platform}
+                      allowMarkdown
+                      onTimestampClick={(sec) => setSeekRequest({ sec, nonce: Date.now() })}
+                    />
                   </p>
                   <button
                     type="button"
@@ -340,7 +406,7 @@ export function TheatreModal({
                   addNote(e);
                 }
               }}
-              placeholder="Write a takeaway or timestamp note… (Ctrl+Enter to save)"
+              placeholder="Write a note — type 01:42 to link a timestamp (Ctrl+Enter)"
               rows={2}
               className="w-full input-field rounded-lg px-2.5 py-2 text-[12.5px] resize-none"
             />

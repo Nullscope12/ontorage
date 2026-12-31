@@ -76,6 +76,7 @@ interface OntAiPanelProps {
   onUpdateSettings: (patch: Partial<WorkspaceSettings>) => Promise<void>;
   onInsertMarkdownIntoPage: (markdown: string) => Promise<void>;
   onInsertArtifactIntoPage?: (kind: 'visual' | 'deck', data: VisualSpec | DeckSpec) => Promise<void>;
+  onConvertVisualToCanvas?: (spec: VisualSpec) => Promise<void>;
   onExecuteActions?: (actions: AiWorkspaceAction[]) => Promise<void>;
   onOpenSettings?: () => void;
 }
@@ -92,6 +93,7 @@ export function OntAiPanel({
   onUpdateSettings,
   onInsertMarkdownIntoPage,
   onInsertArtifactIntoPage,
+  onConvertVisualToCanvas,
   onExecuteActions,
   onOpenSettings,
 }: OntAiPanelProps) {
@@ -185,9 +187,8 @@ export function OntAiPanel({
             Boolean(status.settings?.aiOpenAiBaseUrl)
         );
         setChats(chatList);
-        if (!activeChatId && chatList[0]) {
-          setActiveChatId(chatList[0].id);
-        }
+        // Start on a clean New Conversation by default so old chats never auto-hijack new tasks!
+        // (Users can pick any previous thread from the dropdown above anytime.)
       })
       .catch((err) => {
         if (!cancelled) setChatErr(err.message || 'Could not load Ont Ai');
@@ -224,6 +225,9 @@ export function OntAiPanel({
   useEffect(() => {
     if (!studioSeed || !open) return;
     setTab('chat');
+    // Start a fresh thread for incoming selection actions so old unrelated history never contaminates the reply
+    setActiveChatId(null);
+    setMessages([]);
     seedContextRef.current = studioSeed.contextText || '';
     if (studioSeed.mode === 'visual' || studioSeed.mode === 'deck') {
       openPreAsk(studioSeed.mode, studioSeed.prompt || '', studioSeed.contextText || '');
@@ -873,8 +877,15 @@ export function OntAiPanel({
                                   )
                                 );
                               }}
+                              onConvertToCanvas={
+                                onConvertVisualToCanvas
+                                  ? (spec) => {
+                                      onConvertVisualToCanvas(spec);
+                                    }
+                                  : undefined
+                              }
                               onInsertIntoPage={
-                                activePage && onInsertArtifactIntoPage
+                                onInsertArtifactIntoPage
                                   ? (spec) => {
                                       onInsertArtifactIntoPage('visual', spec);
                                       setInsertedMsgId(m.id);
@@ -899,7 +910,7 @@ export function OntAiPanel({
                                 );
                               }}
                               onInsertIntoPage={
-                                activePage && onInsertArtifactIntoPage
+                                onInsertArtifactIntoPage
                                   ? (spec) => {
                                       onInsertArtifactIntoPage('deck', spec);
                                       setInsertedMsgId(m.id);
@@ -1061,6 +1072,13 @@ export function OntAiPanel({
                       </button>
                     </div>
                   </div>
+                ) : activePage && attachPage ? (
+                  <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 text-[11px] text-[var(--ink-secondary)]">
+                    <FileText className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                    <span className="truncate">
+                      Source attached: <strong className="text-[var(--ink)]">{activePage.title || 'Untitled'}</strong> ({(activePage.blocks || []).length} blocks)
+                    </span>
+                  </div>
                 ) : null}
 
                 {preAsk.mode === 'visual' ? (
@@ -1068,7 +1086,7 @@ export function OntAiPanel({
                     <div className="flex flex-col gap-1">
                       <span className="text-[10.5px] uppercase tracking-wider font-semibold text-[var(--ink-muted)]">Visual Style</span>
                       <div className="flex flex-wrap gap-1">
-                        {(['infographic', 'flowchart', 'process_chevron', 'roadmap', 'timeline', 'mindmap', 'swot', 'quadrant', 'comparison', 'venn', 'pyramid', 'funnel', 'cycle', 'radar', 'scorecard', 'bar', 'horizontal_bar', 'line', 'donut', 'kpi_grid'] as const).map((dt) => (
+                        {(['infographic', 'data_table', 'flowchart', 'process_chevron', 'roadmap', 'timeline', 'mindmap', 'swot', 'quadrant', 'comparison', 'venn', 'pyramid', 'funnel', 'cycle', 'radar', 'scorecard', 'bar', 'horizontal_bar', 'line', 'donut', 'kpi_grid'] as const).map((dt) => (
                           <button
                             key={dt}
                             type="button"
@@ -1079,7 +1097,7 @@ export function OntAiPanel({
                                 : 'border-[var(--border-subtle)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]'
                             }`}
                           >
-                            {dt.replace('_', ' ')}
+                            {dt === 'data_table' ? 'Full Table' : dt.replace('_', ' ')}
                           </button>
                         ))}
                       </div>

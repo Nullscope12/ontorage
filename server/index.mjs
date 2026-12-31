@@ -48,6 +48,8 @@ import {
   listCachedModels,
   parseAttachmentBuffer,
   refreshAllModels,
+  refineAiArtifact,
+  generateVideoChapters,
   runAiChat,
   runAiStructuredArtifact,
   setProviderKey,
@@ -550,6 +552,42 @@ app.post('/api/ai/generate-deck', async (req, res) => {
     res.json(result);
   } catch (err) {
     res.status(400).json({ error: err.message || 'Slide deck generation failed' });
+  }
+});
+
+app.post('/api/ai/refine', async (req, res) => {
+  try {
+    const currentSettings = getSettings();
+    const result = await refineAiArtifact({
+      mode: req.body?.mode === 'deck' ? 'deck' : 'visual',
+      currentSpec: req.body?.currentSpec,
+      instruction: req.body?.instruction || '',
+      selectedModel: req.body?.selectedModel || currentSettings.aiSelectedModel || 'auto',
+      autoFreeOnly:
+        req.body?.autoFreeOnly !== undefined
+          ? Boolean(req.body.autoFreeOnly)
+          : Boolean(currentSettings.aiAutoFreeOnly),
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message || 'Refinement failed' });
+  }
+});
+
+app.post('/api/ai/chapters', async (req, res) => {
+  try {
+    const currentSettings = getSettings();
+    const result = await generateVideoChapters({
+      item: req.body?.item || {},
+      selectedModel: req.body?.selectedModel || currentSettings.aiSelectedModel || 'auto',
+      autoFreeOnly:
+        req.body?.autoFreeOnly !== undefined
+          ? Boolean(req.body.autoFreeOnly)
+          : Boolean(currentSettings.aiAutoFreeOnly),
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message || 'Could not generate chapters' });
   }
 });
 

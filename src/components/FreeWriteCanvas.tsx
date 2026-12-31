@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   MousePointer2,
   Type,
@@ -12,8 +13,13 @@ import {
   Smile,
   Image as ImageIcon,
   Undo2,
+  Redo2,
   Trash2,
   Copy,
+  ClipboardPaste,
+  Unlock,
+  BringToFront,
+  SendToBack,
   Shapes,
   Spline,
   Pencil,
@@ -432,6 +438,17 @@ function vectorPathToD(path: CanvasVectorPath): string {
   return d;
 }
 
+function dashArrayFor(borderStyle?: 'solid' | 'dashed' | 'dotted', dashed?: boolean): string | undefined {
+  if (borderStyle === 'dotted') return '2 5';
+  if (borderStyle === 'dashed' || (borderStyle !== 'solid' && dashed)) return '7 5';
+  return undefined;
+}
+
+function cssBorderStyleFor(borderStyle?: 'solid' | 'dashed' | 'dotted', dashed?: boolean): 'solid' | 'dashed' | 'dotted' {
+  if (borderStyle) return borderStyle;
+  return dashed ? 'dashed' : 'solid';
+}
+
 function strokeToPath(points: Array<[number, number]>): string {
   if (!points.length) return '';
   if (points.length === 1) return `M ${points[0][0]} ${points[0][1]} l 0.1 0.1`;
@@ -464,6 +481,7 @@ export function FreeWriteCanvas({
   headingTops,
 }: FreeWriteCanvasProps) {
   const layerRef = useRef<HTMLDivElement | null>(null);
+  const dockRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [tool, setTool] = useState<Tool>('select');
@@ -479,6 +497,30 @@ export function FreeWriteCanvas({
   const [pendingShape, setPendingShape] = useState<CanvasNodeType | null>(null);
   const [pendingIcon, setPendingIcon] = useState<string | null>(null);
   const [history, setHistory] = useState<PageCanvasData[]>([]);
+  const [redoHistory, setRedoHistory] = useState<PageCanvasData[]>([]);
+  const historyRef = useRef<PageCanvasData[]>([]);
+  historyRef.current = history;
+  const redoHistoryRef = useRef<PageCanvasData[]>([]);
+  redoHistoryRef.current = redoHistory;
+  const nodeElRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const strokeSvgRefs = useRef<Record<string, SVGGElement | null>>({});
+  const pathSvgRefs = useRef<Record<string, SVGGElement | null>>({});
+  const dragRafRef = useRef<number | null>(null);
+  const dragDeltaRef = useRef<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
+  const [edgePreview, setEdgePreview] = useState<{ ids: Set<string>; dx: number; dy: number } | null>(null);
+  const lastPointerLocalRef = useRef<{ x: number; y: number } | null>(null);
+  const clipboardRef = useRef<{
+    nodes: CanvasNode[];
+    edges: CanvasEdge[];
+    strokes: CanvasStroke[];
+    paths: CanvasVectorPath[];
+  } | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<{
+    kind: 'node' | 'edge' | 'stroke' | 'path' | 'multi';
+    id?: string;
+    x: number;
+    y: number;
+  } | null>(null);
 
   const [dragNode, setDragNode] = useState<{
     id: string;
@@ -626,16 +668,189 @@ export function FreeWriteCanvas({
   const nodeMap = effectiveNodeMap;
 
   const commit = (next: PageCanvasData, pushUndo = true) => {
-    if (pushUndo) setHistory((prev) => [...prev.slice(-24), dataRef.current]);
+    if (pushUndo) {
+      setHistory((prev) => [...prev.slice(-39), dataRef.current]);
+      setRedoHistory([]);
+    }
+    dataRef.current = next;
     onChange(next);
   };
 
   const handleUndo = () => {
-    if (!history.length) return;
-    const prev = history[history.length - 1];
-    setHistory((h) => h.slice(0, -1));
+    const curHist = historyRef.current;
+    if (!curHist.length) return;
+    const prev = curHist[curHist.length - 1];
+    setHistory(curHist.slice(0, -1));
+    setRedoHistory((r) => [...r.slice(-39), dataRef.current]);
+    dataRef.current = prev;
     onChange(prev);
   };
+
+  const handleRedo = () => {
+    const curRedo = redoHistoryRef.current;
+    if (!curRedo.length) return;
+    const next = curRedo[curRedo.length - 1];
+    setRedoHistory(curRedo.slice(0, -1));
+    setHistory((h) => [...h.slice(-39), dataRef.current]);
+    dataRef.current = next;
+    onChange(next);
+  };
+
+  const copySelectionToClipboard = () => {
+    const cur = dataRef.current;
+    if (selectedMultiRef.current.length > 0) {
+      const set = new Set(selectedMultiRef.current);
+      const nodes = cur.nodes.filter((n) => set.has(n.id)).map((n) => ({ ...n }));
+      const nodeIds = new Set(nodes.map((n) => n.id));
+      const edges = cur.edges
+        .filter((ed) => set.has(ed.id) || (ed.fromId && ed.toId && nodeIds.has(ed.fromId) && nodeIds.has(ed.toId)))
+        .map((ed) => ({ ...ed }));
+      const strokes = cur.strokes.filter((s) => set.has(s.id)).map((s) => ({ ...s, points: s.points.map(([x, y]) => [x, y] as [number, number]) }));
+      const paths = (cur.paths || []).filter((p) => set.has(p.id)).map((p) => ({ ...p, points: p.points.map((pt) => ({ ...pt })) }));
+      clipboardRef.current = { nodes, edges, strokes, paths };
+    } else if (selectedNodeId) {
+      const n = cur.nodes.find((x) => x.id === selectedNodeId);
+      if (n) clipboardRef.current = { nodes: [{ ...n }], edges: [], strokes: [], paths: [] };
+    } else if (selectedEdgeId) {
+      const ed = cur.edges.find((x) => x.id === selectedEdgeId);
+      if (ed) clipboardRef.current = { nodes: [], edges: [{ ...ed }], strokes: [], paths: [] };
+    } else if (selectedStrokeId) {
+      const st = cur.strokes.find((x) => x.id === selectedStrokeId);
+      if (st) clipboardRef.current = { nodes: [], edges: [], strokes: [{ ...st, points: st.points.map(([x, y]) => [x, y] as [number, number]) }], paths: [] };
+    } else if (selectedPathId) {
+      const vp = (cur.paths || []).find((x) => x.id === selectedPathId);
+      if (vp) clipboardRef.current = { nodes: [], edges: [], strokes: [], paths: [{ ...vp, points: vp.points.map((pt) => ({ ...pt })) }] };
+    }
+  };
+
+  const pasteClipboardElements = () => {
+    const cb = clipboardRef.current;
+    if (!cb || (!cb.nodes.length && !cb.edges.length && !cb.strokes.length && !cb.paths.length)) return;
+    const cur = dataRef.current;
+    const idMap = new Map<string, string>();
+    const offset = 28;
+    const nextNodes: CanvasNode[] = cb.nodes.map((n) => {
+      const nid = makeId('cn');
+      idMap.set(n.id, nid);
+      return { ...n, id: nid, x: n.x + offset, y: n.y + offset, zIndex: (n.zIndex || 10) + 1 };
+    });
+    const nextStrokes: CanvasStroke[] = cb.strokes.map((st) => ({
+      ...st,
+      id: makeId('st'),
+      points: st.points.map(([px, py]) => [px + offset, py + offset] as [number, number]),
+    }));
+    const nextPaths: CanvasVectorPath[] = cb.paths.map((vp) => ({
+      ...vp,
+      id: makeId('vp'),
+      points: vp.points.map((p) => ({
+        x: p.x + offset,
+        y: p.y + offset,
+        inX: p.inX !== undefined ? p.inX + offset : undefined,
+        inY: p.inY !== undefined ? p.inY + offset : undefined,
+        outX: p.outX !== undefined ? p.outX + offset : undefined,
+        outY: p.outY !== undefined ? p.outY + offset : undefined,
+      })),
+    }));
+    const nextEdges: CanvasEdge[] = cb.edges.map((ed) => ({
+      ...ed,
+      id: makeId('ed'),
+      fromId: ed.fromId ? idMap.get(ed.fromId) || undefined : undefined,
+      toId: ed.toId ? idMap.get(ed.toId) || undefined : undefined,
+      x1: ed.x1 !== undefined ? ed.x1 + offset : undefined,
+      y1: ed.y1 !== undefined ? ed.y1 + offset : undefined,
+      x2: ed.x2 !== undefined ? ed.x2 + offset : undefined,
+      y2: ed.y2 !== undefined ? ed.y2 + offset : undefined,
+      bendX: ed.bendX !== undefined ? ed.bendX + offset : undefined,
+      bendY: ed.bendY !== undefined ? ed.bendY + offset : undefined,
+    }));
+
+    commit({
+      ...cur,
+      nodes: [...cur.nodes, ...nextNodes],
+      edges: [...cur.edges, ...nextEdges],
+      strokes: [...cur.strokes, ...nextStrokes],
+      paths: [...(cur.paths || []), ...nextPaths],
+    });
+    // Advance clipboard snapshot offset so repeated Ctrl+V cascades neatly
+    clipboardRef.current = {
+      nodes: nextNodes,
+      edges: nextEdges,
+      strokes: nextStrokes,
+      paths: nextPaths,
+    };
+
+    const allIds = [...nextNodes.map((n) => n.id), ...nextStrokes.map((s) => s.id), ...nextPaths.map((p) => p.id), ...nextEdges.map((e) => e.id)];
+    if (allIds.length > 1) {
+      setSelectedMultiIds(allIds);
+      setSelectedNodeId(null);
+      setSelectedEdgeId(null);
+      setSelectedPathId(null);
+      setSelectedStrokeId(null);
+    } else if (nextNodes[0]) {
+      setSelectedMultiIds([]);
+      setSelectedNodeId(nextNodes[0].id);
+    } else if (nextStrokes[0]) {
+      setSelectedMultiIds([]);
+      setSelectedStrokeId(nextStrokes[0].id);
+    } else if (nextPaths[0]) {
+      setSelectedMultiIds([]);
+      setSelectedPathId(nextPaths[0].id);
+    } else if (nextEdges[0]) {
+      setSelectedMultiIds([]);
+      setSelectedEdgeId(nextEdges[0].id);
+    }
+  };
+
+  const applyLayerOrder = (kind: 'node' | 'stroke' | 'path', id: string, dir: 'front' | 'back') => {
+    const cur = dataRef.current;
+    const allZ = [
+      ...cur.nodes.map((n) => n.zIndex || 10),
+      ...cur.strokes.map((s) => s.zIndex || 5),
+      ...(cur.paths || []).map((p) => p.zIndex || 5),
+    ];
+    const targetZ = dir === 'front' ? Math.max(...allZ, 12) + 2 : Math.max(1, Math.min(...allZ, 10) - 2);
+    if (kind === 'node') updateNode(id, { zIndex: targetZ }, true);
+    else if (kind === 'stroke') updateStroke(id, { zIndex: targetZ }, true);
+    else updateVectorPath(id, { zIndex: targetZ }, true);
+  };
+
+  const clearDragTransforms = () => {
+    if (dragRafRef.current !== null) {
+      cancelAnimationFrame(dragRafRef.current);
+      dragRafRef.current = null;
+    }
+    dragDeltaRef.current = { dx: 0, dy: 0 };
+    Object.values(nodeElRefs.current).forEach((el) => {
+      if (el) el.style.transform = '';
+    });
+    Object.values(strokeSvgRefs.current).forEach((el) => {
+      if (el) el.style.transform = '';
+    });
+    Object.values(pathSvgRefs.current).forEach((el) => {
+      if (el) el.style.transform = '';
+    });
+    setEdgePreview(null);
+  };
+
+  useEffect(() => {
+    if (!ctxMenu && !shapePickerOpen && !iconPickerOpen) return;
+    const close = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-color-spectrum-portal="true"], [data-fw-popup="true"]')) return;
+      if (dockRef.current && target && dockRef.current.contains(target)) {
+        setCtxMenu(null);
+        return;
+      }
+      setCtxMenu(null);
+      setShapePickerOpen(false);
+      setIconPickerOpen(false);
+    };
+    const t = window.setTimeout(() => document.addEventListener('pointerdown', close), 0);
+    return () => {
+      window.clearTimeout(t);
+      document.removeEventListener('pointerdown', close);
+    };
+  }, [ctxMenu, shapePickerOpen, iconPickerOpen]);
 
   const getLocalCoords = (clientX: number, clientY: number) => {
     const rect = layerRef.current?.getBoundingClientRect();
@@ -711,10 +926,46 @@ export function FreeWriteCanvas({
       }
 
       const mod = e.ctrlKey || e.metaKey;
-      if (mod && e.key.toLowerCase() === 'z') {
+      if (mod && e.key.toLowerCase() === 'z' && !e.shiftKey) {
         e.preventDefault();
         handleUndo();
         return;
+      }
+      if (mod && (e.key.toLowerCase() === 'y' || (e.key.toLowerCase() === 'z' && e.shiftKey))) {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+      if (mod && e.key.toLowerCase() === 'c') {
+        if (selectedMultiRef.current.length || selectedNodeId || selectedEdgeId || selectedPathId || selectedStrokeId) {
+          e.preventDefault();
+          copySelectionToClipboard();
+          return;
+        }
+      }
+      if (mod && e.key.toLowerCase() === 'v') {
+        if (clipboardRef.current && (clipboardRef.current.nodes.length || clipboardRef.current.strokes.length || clipboardRef.current.paths.length || clipboardRef.current.edges.length)) {
+          e.preventDefault();
+          pasteClipboardElements();
+          return;
+        }
+      }
+      if (mod && e.key.toLowerCase() === 'd') {
+        if (selectedNodeId) {
+          e.preventDefault();
+          duplicateNode(selectedNodeId);
+          return;
+        }
+        if (selectedStrokeId) {
+          e.preventDefault();
+          duplicateStroke(selectedStrokeId);
+          return;
+        }
+        if (selectedPathId) {
+          e.preventDefault();
+          duplicateVectorPath(selectedPathId);
+          return;
+        }
       }
       if (e.key === 'Enter' && activePenPath) {
         e.preventDefault();
@@ -1123,6 +1374,7 @@ export function FreeWriteCanvas({
 
     const onWinMove = (e: PointerEvent) => {
       const pt = getLocalCoords(e.clientX, e.clientY);
+      lastPointerLocalRef.current = pt;
       const rx = Math.round(pt.x);
       const ry = Math.round(pt.y);
 
@@ -1212,71 +1464,94 @@ export function FreeWriteCanvas({
         return;
       }
 
+      // Butter-smooth GPU translate3d drag preview for multi-selection (NO parent re-render per frame!)
       const mds = multiDragSnapshotRef.current;
       if (mds) {
         const dx = Math.round(pt.x - mds.startX);
         const dy = Math.round(pt.y - mds.startY);
-        const cur = dataRef.current;
-        commit(
-          {
-            ...cur,
-            nodes: cur.nodes.map((n) =>
-              mds.nodes[n.id] ? { ...n, x: Math.max(4, mds.nodes[n.id].x + dx), y: Math.max(4, mds.nodes[n.id].y + dy) } : n
-            ),
-            strokes: cur.strokes.map((st) =>
-              mds.strokes[st.id] ? { ...st, points: mds.strokes[st.id].map(([px, py]) => [px + dx, py + dy] as [number, number]) } : st
-            ),
-            paths: (cur.paths || []).map((vp) =>
-              mds.paths[vp.id]
-                ? {
-                    ...vp,
-                    points: mds.paths[vp.id].map((p) => ({
-                      x: p.x + dx,
-                      y: p.y + dy,
-                      inX: p.inX !== undefined ? p.inX + dx : undefined,
-                      inY: p.inY !== undefined ? p.inY + dy : undefined,
-                      outX: p.outX !== undefined ? p.outX + dx : undefined,
-                      outY: p.outY !== undefined ? p.outY + dy : undefined,
-                    })),
-                  }
-                : vp
-            ),
-          },
-          false
-        );
+        dragDeltaRef.current = { dx, dy };
+        if (dragRafRef.current === null) {
+          dragRafRef.current = requestAnimationFrame(() => {
+            dragRafRef.current = null;
+            const { dx: lx, dy: ly } = dragDeltaRef.current;
+            const tr = `translate3d(${lx}px, ${ly}px, 0)`;
+            Object.keys(mds.nodes).forEach((id) => {
+              const el = nodeElRefs.current[id];
+              if (el) el.style.transform = tr;
+            });
+            Object.keys(mds.strokes).forEach((id) => {
+              const el = strokeSvgRefs.current[id];
+              if (el) el.style.transform = tr;
+            });
+            Object.keys(mds.paths).forEach((id) => {
+              const el = pathSvgRefs.current[id];
+              if (el) el.style.transform = tr;
+            });
+            const hasConnEdges = dataRef.current.edges.some(
+              (ed) => (ed.fromId && ed.fromId in mds.nodes) || (ed.toId && ed.toId in mds.nodes)
+            );
+            if (hasConnEdges) {
+              setEdgePreview({ ids: new Set(Object.keys(mds.nodes)), dx: lx, dy: ly });
+            }
+          });
+        }
         return;
       }
 
+      // Butter-smooth GPU translate3d drag preview for single node
       const dn = dragNodeRef.current;
       if (dn) {
-        const nx = Math.max(4, Math.round(dn.origX + (pt.x - dn.startX)));
-        const ny = Math.max(4, Math.round(dn.origY + (pt.y - dn.startY)));
-        updateNode(dn.id, { x: nx, y: ny }, false);
+        const dx = Math.round(pt.x - dn.startX);
+        const dy = Math.round(pt.y - dn.startY);
+        dragDeltaRef.current = { dx, dy };
+        if (dragRafRef.current === null) {
+          dragRafRef.current = requestAnimationFrame(() => {
+            dragRafRef.current = null;
+            const { dx: lx, dy: ly } = dragDeltaRef.current;
+            const el = nodeElRefs.current[dn.id];
+            if (el) el.style.transform = `translate3d(${lx}px, ${ly}px, 0)`;
+            const hasConnEdges = dataRef.current.edges.some(
+              (ed) => ed.fromId === dn.id || ed.toId === dn.id
+            );
+            if (hasConnEdges) {
+              setEdgePreview({ ids: new Set([dn.id]), dx: lx, dy: ly });
+            }
+          });
+        }
         return;
       }
 
+      // Butter-smooth GPU translate3d drag preview for pencil stroke
       const ds = dragStrokeRef.current;
       if (ds) {
         const dx = Math.round(pt.x - ds.startX);
         const dy = Math.round(pt.y - ds.startY);
-        const movedPts = ds.origPoints.map(([px, py]) => [px + dx, py + dy] as [number, number]);
-        updateStroke(ds.id, { points: movedPts }, false);
+        dragDeltaRef.current = { dx, dy };
+        if (dragRafRef.current === null) {
+          dragRafRef.current = requestAnimationFrame(() => {
+            dragRafRef.current = null;
+            const { dx: lx, dy: ly } = dragDeltaRef.current;
+            const el = strokeSvgRefs.current[ds.id];
+            if (el) el.style.transform = `translate3d(${lx}px, ${ly}px, 0)`;
+          });
+        }
         return;
       }
 
+      // Butter-smooth GPU translate3d drag preview for Bezier vector path
       const dp = dragPathRef.current;
       if (dp) {
         const dx = Math.round(pt.x - dp.startX);
         const dy = Math.round(pt.y - dp.startY);
-        const movedPts: CanvasPathPoint[] = dp.origPoints.map((p) => ({
-          x: p.x + dx,
-          y: p.y + dy,
-          inX: p.inX !== undefined ? p.inX + dx : undefined,
-          inY: p.inY !== undefined ? p.inY + dy : undefined,
-          outX: p.outX !== undefined ? p.outX + dx : undefined,
-          outY: p.outY !== undefined ? p.outY + dy : undefined,
-        }));
-        updateVectorPath(dp.id, { points: movedPts }, false);
+        dragDeltaRef.current = { dx, dy };
+        if (dragRafRef.current === null) {
+          dragRafRef.current = requestAnimationFrame(() => {
+            dragRafRef.current = null;
+            const { dx: lx, dy: ly } = dragDeltaRef.current;
+            const el = pathSvgRefs.current[dp.id];
+            if (el) el.style.transform = `translate3d(${lx}px, ${ly}px, 0)`;
+          });
+        }
         return;
       }
 
@@ -1352,34 +1627,84 @@ export function FreeWriteCanvas({
         setMarquee(null);
       }
       if (multiDragSnapshotRef.current) {
+        const mds = multiDragSnapshotRef.current;
+        const { dx, dy } = dragDeltaRef.current;
         multiDragSnapshotRef.current = null;
+        clearDragTransforms();
+        if (dx !== 0 || dy !== 0) {
+          const cur = dataRef.current;
+          commit(
+            {
+              ...cur,
+              nodes: cur.nodes.map((n) =>
+                mds.nodes[n.id] ? { ...n, x: Math.max(4, mds.nodes[n.id].x + dx), y: Math.max(4, mds.nodes[n.id].y + dy) } : n
+              ),
+              strokes: cur.strokes.map((st) =>
+                mds.strokes[st.id] ? { ...st, points: mds.strokes[st.id].map(([px, py]) => [px + dx, py + dy] as [number, number]) } : st
+              ),
+              paths: (cur.paths || []).map((vp) =>
+                mds.paths[vp.id]
+                  ? {
+                      ...vp,
+                      points: mds.paths[vp.id].map((p) => ({
+                        x: p.x + dx,
+                        y: p.y + dy,
+                        inX: p.inX !== undefined ? p.inX + dx : undefined,
+                        inY: p.inY !== undefined ? p.inY + dy : undefined,
+                        outX: p.outX !== undefined ? p.outX + dx : undefined,
+                        outY: p.outY !== undefined ? p.outY + dy : undefined,
+                      })),
+                    }
+                  : vp
+              ),
+            },
+            false
+          );
+        }
       }
       if (dragNodeRef.current) {
-        const curNode = dataRef.current.nodes.find((n) => n.id === dragNodeRef.current!.id);
-        if (curNode) {
-          const binding = bindHeadingAtY(curNode.y);
-          updateNode(curNode.id, binding, false);
-        }
+        const dn = dragNodeRef.current;
+        const { dx, dy } = dragDeltaRef.current;
         dragNodeRef.current = null;
         setDragNode(null);
+        clearDragTransforms();
+        if (dx !== 0 || dy !== 0) {
+          const nx = Math.max(4, dn.origX + dx);
+          const ny = Math.max(4, dn.origY + dy);
+          const binding = bindHeadingAtY(ny);
+          updateNode(dn.id, { x: nx, y: ny, ...binding }, false);
+        }
       }
       if (dragStrokeRef.current) {
-        const curStroke = dataRef.current.strokes.find((st) => st.id === dragStrokeRef.current!.id);
-        if (curStroke && curStroke.points.length) {
-          const binding = bindHeadingAtY(curStroke.points[0][1]);
-          updateStroke(curStroke.id, binding, false);
-        }
+        const ds = dragStrokeRef.current;
+        const { dx, dy } = dragDeltaRef.current;
         dragStrokeRef.current = null;
         setDragStroke(null);
+        clearDragTransforms();
+        if (dx !== 0 || dy !== 0) {
+          const movedPts = ds.origPoints.map(([px, py]) => [px + dx, py + dy] as [number, number]);
+          const binding = movedPts.length ? bindHeadingAtY(movedPts[0][1]) : {};
+          updateStroke(ds.id, { points: movedPts, ...binding }, false);
+        }
       }
       if (dragPathRef.current) {
-        const curPath = (dataRef.current.paths || []).find((p) => p.id === dragPathRef.current!.id);
-        if (curPath && curPath.points.length) {
-          const binding = bindHeadingAtY(curPath.points[0].y);
-          updateVectorPath(curPath.id, binding, false);
-        }
+        const dp = dragPathRef.current;
+        const { dx, dy } = dragDeltaRef.current;
         dragPathRef.current = null;
         setDragPath(null);
+        clearDragTransforms();
+        if (dx !== 0 || dy !== 0) {
+          const movedPts: CanvasPathPoint[] = dp.origPoints.map((p) => ({
+            x: p.x + dx,
+            y: p.y + dy,
+            inX: p.inX !== undefined ? p.inX + dx : undefined,
+            inY: p.inY !== undefined ? p.inY + dy : undefined,
+            outX: p.outX !== undefined ? p.outX + dx : undefined,
+            outY: p.outY !== undefined ? p.outY + dy : undefined,
+          }));
+          const binding = movedPts.length ? bindHeadingAtY(movedPts[0].y) : {};
+          updateVectorPath(dp.id, { points: movedPts, ...binding }, false);
+        }
       }
       if (resizeNodeRef.current) {
         resizeNodeRef.current = null;
@@ -1630,39 +1955,93 @@ export function FreeWriteCanvas({
               e.stopPropagation();
               const pt = getLocalCoords(e.clientX, e.clientY);
               if (selectedMultiRef.current.includes(st.id) && selectedMultiRef.current.length > 1) {
+                if (e.altKey) {
+                  // Alt+Drag multi-selection clones all selected items and drags the clones!
+                  const cur = dataRef.current;
+                  const set = new Set(selectedMultiRef.current);
+                  const newNodes = cur.nodes.filter((x) => set.has(x.id)).map((x) => ({ ...x, id: makeId('cn') }));
+                  const newStrokes = cur.strokes.filter((x) => set.has(x.id)).map((x) => ({ ...x, id: makeId('st'), points: x.points.map(([px, py]) => [px, py] as [number, number]) }));
+                  const newPaths = (cur.paths || []).filter((x) => set.has(x.id)).map((x) => ({ ...x, id: makeId('vp'), points: x.points.map((pp) => ({ ...pp })) }));
+                  const nextIds = [...newNodes.map((x) => x.id), ...newStrokes.map((x) => x.id), ...newPaths.map((x) => x.id)];
+                  commit({ ...cur, nodes: [...cur.nodes, ...newNodes], strokes: [...cur.strokes, ...newStrokes], paths: [...(cur.paths || []), ...newPaths] });
+                  setSelectedMultiIds(nextIds);
+                  selectedMultiRef.current = nextIds;
+                  const nodesMap: Record<string, { x: number; y: number }> = {};
+                  const strokesMap: Record<string, Array<[number, number]>> = {};
+                  const pathsMap: Record<string, CanvasPathPoint[]> = {};
+                  newNodes.forEach((x) => { nodesMap[x.id] = { x: x.x, y: x.y }; });
+                  newStrokes.forEach((x) => { strokesMap[x.id] = x.points.map(([px, py]) => [px, py] as [number, number]); });
+                  newPaths.forEach((x) => { pathsMap[x.id] = x.points.map((pp) => ({ ...pp })); });
+                  multiDragSnapshotRef.current = { startX: pt.x, startY: pt.y, nodes: nodesMap, strokes: strokesMap, paths: pathsMap };
+                  return;
+                }
                 const cur = dataRef.current;
                 const nodesMap: Record<string, { x: number; y: number }> = {};
                 const strokesMap: Record<string, Array<[number, number]>> = {};
                 const pathsMap: Record<string, CanvasPathPoint[]> = {};
                 for (const id of selectedMultiRef.current) {
                   const n = cur.nodes.find((x) => x.id === id);
-                  if (n) nodesMap[id] = { x: n.x, y: n.y };
+                  if (n && !n.locked) nodesMap[id] = { x: n.x, y: n.y };
                   const s = cur.strokes.find((x) => x.id === id);
                   if (s) strokesMap[id] = s.points.map(([px, py]) => [px, py] as [number, number]);
                   const p = (cur.paths || []).find((x) => x.id === id);
                   if (p) pathsMap[id] = p.points.map((pp) => ({ ...pp }));
                 }
                 multiDragSnapshotRef.current = { startX: pt.x, startY: pt.y, nodes: nodesMap, strokes: strokesMap, paths: pathsMap };
-                setHistory((prev) => [...prev.slice(-24), cur]);
+                setHistory((prev) => [...prev.slice(-39), cur]);
+                setRedoHistory([]);
                 return;
               }
+              let activeStrokeTarget = st;
+              if (e.altKey) {
+                const clone: CanvasStroke = {
+                  ...st,
+                  id: makeId('st'),
+                  points: st.points.map(([px, py]) => [px, py] as [number, number]),
+                };
+                commit({ ...dataRef.current, strokes: [...dataRef.current.strokes, clone] });
+                activeStrokeTarget = clone;
+              } else {
+                setHistory((prev) => [...prev.slice(-39), dataRef.current]);
+                setRedoHistory([]);
+              }
               setSelectedMultiIds([]);
-              setSelectedStrokeId(st.id);
+              setSelectedStrokeId(activeStrokeTarget.id);
               setSelectedNodeId(null);
               setSelectedEdgeId(null);
               setSelectedPathId(null);
-              setHistory((prev) => [...prev.slice(-24), dataRef.current]);
               const ds = {
-                id: st.id,
+                id: activeStrokeTarget.id,
                 startX: pt.x,
                 startY: pt.y,
-                origPoints: st.points.map(([px, py]) => [px, py] as [number, number]),
+                origPoints: activeStrokeTarget.points.map(([px, py]) => [px, py] as [number, number]),
               };
               dragStrokeRef.current = ds;
               setDragStroke(ds);
             };
             return (
-              <g key={st.id}>
+              <g
+                key={st.id}
+                ref={(el) => {
+                  strokeSvgRefs.current[st.id] = el;
+                }}
+                style={{ opacity: st.opacity ?? 1 }}
+                onContextMenu={(e) => {
+                  if (!active) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setSelectedStrokeId(st.id);
+                  setSelectedNodeId(null);
+                  setSelectedEdgeId(null);
+                  setSelectedPathId(null);
+                  setCtxMenu({
+                    kind: selectedMultiRef.current.includes(st.id) && selectedMultiRef.current.length > 1 ? 'multi' : 'stroke',
+                    id: st.id,
+                    x: Math.min(window.innerWidth - 260, e.clientX),
+                    y: Math.min(window.innerHeight - 360, e.clientY),
+                  });
+                }}
+              >
                 {active ? (
                   <path
                     d={d}
@@ -1681,6 +2060,7 @@ export function FreeWriteCanvas({
                   fill="none"
                   stroke={resolveCanvasColor(st.color).stroke}
                   strokeWidth={(st.width || 2.5) + (isSel ? 0.8 : 0)}
+                  strokeDasharray={dashArrayFor(st.borderStyle, false)}
                   strokeLinecap="round"
                   strokeLinejoin="round"
                   pointerEvents="none"
@@ -1770,23 +2150,56 @@ export function FreeWriteCanvas({
                 setHistory((prev) => [...prev.slice(-24), cur]);
                 return;
               }
+              let activePathTarget = vp;
+              if (e.altKey) {
+                const clone: CanvasVectorPath = {
+                  ...vp,
+                  id: makeId('vp'),
+                  points: vp.points.map((p) => ({ ...p })),
+                };
+                commit({ ...dataRef.current, paths: [...(dataRef.current.paths || []), clone] });
+                activePathTarget = clone;
+              } else {
+                setHistory((prev) => [...prev.slice(-39), dataRef.current]);
+                setRedoHistory([]);
+              }
               setSelectedMultiIds([]);
-              setSelectedPathId(vp.id);
+              setSelectedPathId(activePathTarget.id);
               setSelectedNodeId(null);
               setSelectedEdgeId(null);
               setSelectedStrokeId(null);
-              setHistory((prev) => [...prev.slice(-24), dataRef.current]);
               const dp = {
-                id: vp.id,
+                id: activePathTarget.id,
                 startX: pt.x,
                 startY: pt.y,
-                origPoints: vp.points.map((p) => ({ ...p })),
+                origPoints: activePathTarget.points.map((p) => ({ ...p })),
               };
               dragPathRef.current = dp;
               setDragPath(dp);
             };
             return (
-              <g key={vp.id}>
+              <g
+                key={vp.id}
+                ref={(el) => {
+                  pathSvgRefs.current[vp.id] = el;
+                }}
+                style={{ opacity: vp.opacity ?? 1 }}
+                onContextMenu={(e) => {
+                  if (!active) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setSelectedPathId(vp.id);
+                  setSelectedNodeId(null);
+                  setSelectedEdgeId(null);
+                  setSelectedStrokeId(null);
+                  setCtxMenu({
+                    kind: selectedMultiRef.current.includes(vp.id) && selectedMultiRef.current.length > 1 ? 'multi' : 'path',
+                    id: vp.id,
+                    x: Math.min(window.innerWidth - 260, e.clientX),
+                    y: Math.min(window.innerHeight - 360, e.clientY),
+                  });
+                }}
+              >
                 {active ? (
                   <path
                     d={d}
@@ -1805,7 +2218,7 @@ export function FreeWriteCanvas({
                   fill={vp.fill ? cs.fillBg : 'none'}
                   stroke={cs.stroke}
                   strokeWidth={(vp.strokeWidth || 2) + (isSel ? 0.6 : 0)}
-                  strokeDasharray={vp.dashed ? '6 5' : undefined}
+                  strokeDasharray={dashArrayFor(vp.borderStyle, vp.dashed)}
                   strokeLinecap="round"
                   strokeLinejoin="round"
                   pointerEvents="none"
@@ -1993,9 +2406,11 @@ export function FreeWriteCanvas({
             let p1 = { x: edge.x1 || 0, y: (edge.y1 || 0) + edy, nx: 1, ny: 0 };
             let p2 = { x: edge.x2 || 0, y: (edge.y2 || 0) + edy, nx: -1, ny: 0 };
             if (edge.fromId && edge.toId) {
-              const a = nodeMap.get(edge.fromId);
-              const b = nodeMap.get(edge.toId);
-              if (!a || !b) return null;
+              const rawA = nodeMap.get(edge.fromId);
+              const rawB = nodeMap.get(edge.toId);
+              if (!rawA || !rawB) return null;
+              const a = edgePreview && edgePreview.ids.has(rawA.id) ? { ...rawA, x: rawA.x + edgePreview.dx, y: rawA.y + edgePreview.dy } : rawA;
+              const b = edgePreview && edgePreview.ids.has(rawB.id) ? { ...rawB, x: rawB.x + edgePreview.dx, y: rawB.y + edgePreview.dy } : rawB;
               const [autoA, autoB] = pickBestSides(a, b);
               p1 = getPortPoint(a, edge.fromSide || autoA);
               p2 = getPortPoint(b, edge.toSide || autoB);
@@ -2012,7 +2427,25 @@ export function FreeWriteCanvas({
             const mkId = markerIdForColor(edge.color);
 
             return (
-              <g key={edge.id}>
+              <g
+                key={edge.id}
+                style={{ opacity: edge.opacity ?? 1 }}
+                onContextMenu={(e) => {
+                  if (!active) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setSelectedEdgeId(edge.id);
+                  setSelectedNodeId(null);
+                  setSelectedPathId(null);
+                  setSelectedStrokeId(null);
+                  setCtxMenu({
+                    kind: 'edge',
+                    id: edge.id,
+                    x: Math.min(window.innerWidth - 260, e.clientX),
+                    y: Math.min(window.innerHeight - 360, e.clientY),
+                  });
+                }}
+              >
                 {active ? (
                   <path
                     d={d}
@@ -2036,7 +2469,7 @@ export function FreeWriteCanvas({
                   fill="none"
                   stroke={strokeColor}
                   strokeWidth={(edge.strokeWidth || 2) + (isSel ? 1 : 0)}
-                  strokeDasharray={edge.dashed ? '6 5' : undefined}
+                  strokeDasharray={dashArrayFor(edge.borderStyle, edge.dashed)}
                   strokeLinecap="round"
                   pointerEvents="none"
                   markerEnd={edge.arrowEnd !== false ? `url(#${mkId})` : undefined}
@@ -2144,52 +2577,117 @@ export function FreeWriteCanvas({
           return (
             <div
               key={node.id}
+              ref={(el) => {
+                nodeElRefs.current[rawNode.id] = el;
+              }}
               data-node-card="true"
-              onPointerDown={(e) => {
-                if (!active || isEditing) return;
+              onContextMenu={(e) => {
+                if (!active) return;
                 e.preventDefault();
                 e.stopPropagation();
+                if (!selectedMultiRef.current.includes(rawNode.id)) {
+                  setSelectedMultiIds([]);
+                  setSelectedNodeId(rawNode.id);
+                  setSelectedEdgeId(null);
+                  setSelectedPathId(null);
+                  setSelectedStrokeId(null);
+                }
+                setCtxMenu({
+                  kind: selectedMultiRef.current.includes(rawNode.id) && selectedMultiRef.current.length > 1 ? 'multi' : 'node',
+                  id: rawNode.id,
+                  x: Math.min(window.innerWidth - 270, e.clientX),
+                  y: Math.min(window.innerHeight - 430, e.clientY),
+                });
+              }}
+              onPointerDown={(e) => {
+                if (!active || isEditing || e.button !== 0) return;
+                e.preventDefault();
+                e.stopPropagation();
+                setCtxMenu(null);
                 if (isArrowTool) {
                   const pt = getLocalCoords(e.clientX, e.clientY);
                   startPortConnect(e, node, nearestPort(node, pt.x, pt.y));
                   return;
                 }
+                if (rawNode.locked) {
+                  setSelectedNodeId(rawNode.id);
+                  setSelectedEdgeId(null);
+                  setSelectedPathId(null);
+                  setSelectedStrokeId(null);
+                  return;
+                }
                 const pt = getLocalCoords(e.clientX, e.clientY);
                 if (selectedMultiRef.current.includes(rawNode.id) && selectedMultiRef.current.length > 1) {
+                  if (e.altKey) {
+                    // Alt+Drag multi-selection duplicates the group and drags the duplicate!
+                    const cur = dataRef.current;
+                    const set = new Set(selectedMultiRef.current);
+                    const idMap = new Map<string, string>();
+                    const newNodes = cur.nodes.filter((x) => set.has(x.id)).map((x) => {
+                      const nid = makeId('cn');
+                      idMap.set(x.id, nid);
+                      return { ...x, id: nid, zIndex: (x.zIndex || 10) + 1 };
+                    });
+                    const newStrokes = cur.strokes.filter((x) => set.has(x.id)).map((x) => ({ ...x, id: makeId('st'), points: x.points.map(([px, py]) => [px, py] as [number, number]) }));
+                    const newPaths = (cur.paths || []).filter((x) => set.has(x.id)).map((x) => ({ ...x, id: makeId('vp'), points: x.points.map((pp) => ({ ...pp })) }));
+                    const newEdges = cur.edges.filter((ed) => ed.fromId && ed.toId && idMap.has(ed.fromId) && idMap.has(ed.toId)).map((ed) => ({ ...ed, id: makeId('ed'), fromId: idMap.get(ed.fromId!), toId: idMap.get(ed.toId!) }));
+                    const nextIds = [...newNodes.map((x) => x.id), ...newStrokes.map((x) => x.id), ...newPaths.map((x) => x.id)];
+                    commit({ ...cur, nodes: [...cur.nodes, ...newNodes], edges: [...cur.edges, ...newEdges], strokes: [...cur.strokes, ...newStrokes], paths: [...(cur.paths || []), ...newPaths] });
+                    setSelectedMultiIds(nextIds);
+                    selectedMultiRef.current = nextIds;
+                    const nodesMap: Record<string, { x: number; y: number }> = {};
+                    const strokesMap: Record<string, Array<[number, number]>> = {};
+                    const pathsMap: Record<string, CanvasPathPoint[]> = {};
+                    newNodes.forEach((x) => { nodesMap[x.id] = { x: x.x, y: x.y }; });
+                    newStrokes.forEach((x) => { strokesMap[x.id] = x.points.map(([px, py]) => [px, py] as [number, number]); });
+                    newPaths.forEach((x) => { pathsMap[x.id] = x.points.map((pp) => ({ ...pp })); });
+                    multiDragSnapshotRef.current = { startX: pt.x, startY: pt.y, nodes: nodesMap, strokes: strokesMap, paths: pathsMap };
+                    return;
+                  }
                   const cur = dataRef.current;
                   const nodesMap: Record<string, { x: number; y: number }> = {};
                   const strokesMap: Record<string, Array<[number, number]>> = {};
                   const pathsMap: Record<string, CanvasPathPoint[]> = {};
                   for (const id of selectedMultiRef.current) {
                     const n = cur.nodes.find((x) => x.id === id);
-                    if (n) nodesMap[id] = { x: n.x, y: n.y };
+                    if (n && !n.locked) nodesMap[id] = { x: n.x, y: n.y };
                     const s = cur.strokes.find((x) => x.id === id);
                     if (s) strokesMap[id] = s.points.map(([px, py]) => [px, py] as [number, number]);
                     const p = (cur.paths || []).find((x) => x.id === id);
                     if (p) pathsMap[id] = p.points.map((pp) => ({ ...pp }));
                   }
                   multiDragSnapshotRef.current = { startX: pt.x, startY: pt.y, nodes: nodesMap, strokes: strokesMap, paths: pathsMap };
-                  setHistory((prev) => [...prev.slice(-24), cur]);
+                  setHistory((prev) => [...prev.slice(-39), cur]);
+                  setRedoHistory([]);
                   return;
                 }
+                let targetNode = rawNode;
+                if (e.altKey) {
+                  // Alt+Drag leaves original behind and drags a brand new clone!
+                  const clone: CanvasNode = { ...rawNode, id: makeId('cn'), zIndex: (rawNode.zIndex || 10) + 1 };
+                  commit({ ...dataRef.current, nodes: [...dataRef.current.nodes, clone] });
+                  targetNode = clone;
+                } else {
+                  setHistory((prev) => [...prev.slice(-39), dataRef.current]);
+                  setRedoHistory([]);
+                }
                 setSelectedMultiIds([]);
-                setSelectedNodeId(node.id);
+                setSelectedNodeId(targetNode.id);
                 setSelectedEdgeId(null);
                 setSelectedPathId(null);
                 setSelectedStrokeId(null);
-                setHistory((prev) => [...prev.slice(-24), dataRef.current]);
                 const dn = {
-                  id: rawNode.id,
+                  id: targetNode.id,
                   startX: pt.x,
                   startY: pt.y,
-                  origX: rawNode.x,
-                  origY: rawNode.y,
+                  origX: targetNode.x,
+                  origY: targetNode.y,
                 };
                 dragNodeRef.current = dn;
                 setDragNode(dn);
               }}
               onDoubleClick={(e) => {
-                if (!active) return;
+                if (!active || rawNode.locked) return;
                 e.stopPropagation();
                 if (node.type !== 'icon' && node.type !== 'image') setEditingNodeId(node.id);
               }}
@@ -2198,13 +2696,15 @@ export function FreeWriteCanvas({
                 top: `${node.y}px`,
                 width: `${node.w}px`,
                 height: `${node.h}px`,
+                opacity: node.opacity ?? 1,
                 zIndex: isSel ? 30 : node.zIndex || 12,
+                willChange: dragNode?.id === rawNode.id || (selectedMultiIds.includes(rawNode.id) && selectedMultiIds.length > 1) ? 'transform' : undefined,
               }}
               className={`absolute group/node select-none touch-none ${
                 active && node.type !== 'frame'
                   ? 'pointer-events-auto'
                   : 'pointer-events-none'
-              } ${active && !isEditing ? 'cursor-move' : ''}`}
+              } ${active && !isEditing ? (rawNode.locked ? 'cursor-not-allowed' : 'cursor-move') : ''}`}
             >
               {renderNodeVisual(node, cs, isSel, isEditing, IconComp, (t) => updateNode(node.id, { text: t }), () => setEditingNodeId(null))}
 
@@ -2267,7 +2767,7 @@ export function FreeWriteCanvas({
 
       {/* Floating Tool Dock */}
       {active ? (
-        <div className="print-hide fixed bottom-5 left-1/2 -translate-x-1/2 z-40 flex flex-col items-center gap-2 max-w-[96vw]">
+        <div ref={dockRef} className="print-hide fixed bottom-5 left-1/2 -translate-x-1/2 z-40 flex flex-col items-center gap-2 max-w-[96vw]">
           {selectedMultiIds.length > 1 ? (
             <div className="px-3 py-1.5 rounded-xl ont-dropdown flex flex-wrap items-center gap-2 text-[12px]">
               <span className="text-[11px] font-mono-ui text-[var(--accent)]">
@@ -2802,6 +3302,7 @@ export function FreeWriteCanvas({
             <div className="w-px h-5 bg-[var(--border-strong)] mx-1" />
 
             <ToolBtn active={false} disabled={!history.length} onClick={handleUndo} title="Undo (Ctrl+Z)" icon={<Undo2 className="w-4 h-4" />} />
+            <ToolBtn active={false} disabled={!redoHistory.length} onClick={handleRedo} title="Redo (Ctrl+Y / Ctrl+Shift+Z)" icon={<Redo2 className="w-4 h-4" />} />
             <ToolBtn active={false} disabled={!data.nodes.length && !data.edges.length && !data.strokes.length && !(data.paths || []).length} onClick={() => { commit({ nodes: [], edges: [], strokes: [], paths: [], showDotGrid: true }); setSelectedNodeId(null); setSelectedEdgeId(null); setSelectedPathId(null); }} title="Clear Free Write layer" icon={<Trash2 className="w-4 h-4 text-[var(--danger)]" />} />
           </div>
 
@@ -2816,6 +3317,431 @@ export function FreeWriteCanvas({
           ) : null}
         </div>
       ) : null}
+
+      {/* Full Right-Click Properties Context Menu (Nodes, Arrows, Strokes, Bezier Paths & Multi-selection) */}
+      {ctxMenu && active
+        ? createPortal(
+            <div
+              data-fw-popup="true"
+              onClick={(e) => e.stopPropagation()}
+              onContextMenu={(e) => e.preventDefault()}
+              style={{
+                position: 'fixed',
+                left: `${Math.max(8, Math.min(window.innerWidth - 268, ctxMenu.x))}px`,
+                top: `${Math.max(8, Math.min(window.innerHeight - 440, ctxMenu.y))}px`,
+                zIndex: 9998,
+                width: '256px',
+              }}
+              className="print-hide p-2.5 rounded-2xl ont-dropdown flex flex-col gap-2 text-[12px] max-h-[82vh] overflow-y-auto animate-in"
+            >
+              {(() => {
+                const n = ctxMenu.kind === 'node' && ctxMenu.id ? dataRef.current.nodes.find((x) => x.id === ctxMenu.id) : null;
+                const ed = ctxMenu.kind === 'edge' && ctxMenu.id ? dataRef.current.edges.find((x) => x.id === ctxMenu.id) : null;
+                const st = ctxMenu.kind === 'stroke' && ctxMenu.id ? dataRef.current.strokes.find((x) => x.id === ctxMenu.id) : null;
+                const vp = ctxMenu.kind === 'path' && ctxMenu.id ? (dataRef.current.paths || []).find((x) => x.id === ctxMenu.id) : null;
+
+                const applyColor = (c: CanvasColor) => {
+                  if (ctxMenu.kind === 'multi') {
+                    const set = new Set(selectedMultiRef.current);
+                    const cur = dataRef.current;
+                    commit({
+                      ...cur,
+                      nodes: cur.nodes.map((x) => (set.has(x.id) ? { ...x, color: c } : x)),
+                      edges: cur.edges.map((x) => (set.has(x.id) ? { ...x, color: c } : x)),
+                      strokes: cur.strokes.map((x) => (set.has(x.id) ? { ...x, color: c } : x)),
+                      paths: (cur.paths || []).map((x) => (set.has(x.id) ? { ...x, color: c } : x)),
+                    });
+                  } else if (n) updateNode(n.id, { color: c }, true);
+                  else if (ed) updateEdge(ed.id, { color: c }, true);
+                  else if (st) updateStroke(st.id, { color: c }, true);
+                  else if (vp) updateVectorPath(vp.id, { color: c }, true);
+                };
+
+                const applyBorderStyle = (bs: 'solid' | 'dashed' | 'dotted') => {
+                  const isDash = bs !== 'solid';
+                  if (ctxMenu.kind === 'multi') {
+                    const set = new Set(selectedMultiRef.current);
+                    const cur = dataRef.current;
+                    commit({
+                      ...cur,
+                      nodes: cur.nodes.map((x) => (set.has(x.id) ? { ...x, borderStyle: bs, dashed: isDash } : x)),
+                      edges: cur.edges.map((x) => (set.has(x.id) ? { ...x, borderStyle: bs, dashed: isDash } : x)),
+                      strokes: cur.strokes.map((x) => (set.has(x.id) ? { ...x, borderStyle: bs } : x)),
+                      paths: (cur.paths || []).map((x) => (set.has(x.id) ? { ...x, borderStyle: bs, dashed: isDash } : x)),
+                    });
+                  } else if (n) updateNode(n.id, { borderStyle: bs, dashed: isDash }, true);
+                  else if (ed) updateEdge(ed.id, { borderStyle: bs, dashed: isDash }, true);
+                  else if (st) updateStroke(st.id, { borderStyle: bs }, true);
+                  else if (vp) updateVectorPath(vp.id, { borderStyle: bs, dashed: isDash }, true);
+                };
+
+                const applyWidth = (w: number) => {
+                  if (ctxMenu.kind === 'multi') {
+                    const set = new Set(selectedMultiRef.current);
+                    const cur = dataRef.current;
+                    commit({
+                      ...cur,
+                      nodes: cur.nodes.map((x) => (set.has(x.id) ? { ...x, strokeWidth: w } : x)),
+                      edges: cur.edges.map((x) => (set.has(x.id) ? { ...x, strokeWidth: w } : x)),
+                      strokes: cur.strokes.map((x) => (set.has(x.id) ? { ...x, width: w } : x)),
+                      paths: (cur.paths || []).map((x) => (set.has(x.id) ? { ...x, strokeWidth: w } : x)),
+                    });
+                  } else if (n) updateNode(n.id, { strokeWidth: w }, true);
+                  else if (ed) updateEdge(ed.id, { strokeWidth: w }, true);
+                  else if (st) updateStroke(st.id, { width: w }, true);
+                  else if (vp) updateVectorPath(vp.id, { strokeWidth: w }, true);
+                };
+
+                const applyOpacity = (op: number) => {
+                  if (n) updateNode(n.id, { opacity: op }, true);
+                  else if (ed) updateEdge(ed.id, { opacity: op }, true);
+                  else if (st) updateStroke(st.id, { opacity: op }, true);
+                  else if (vp) updateVectorPath(vp.id, { opacity: op }, true);
+                };
+
+                const curBorderStyle: 'solid' | 'dashed' | 'dotted' = n
+                  ? cssBorderStyleFor(n.borderStyle, n.dashed)
+                  : ed
+                  ? cssBorderStyleFor(ed.borderStyle, ed.dashed)
+                  : st
+                  ? st.borderStyle || 'solid'
+                  : vp
+                  ? cssBorderStyleFor(vp.borderStyle, vp.dashed)
+                  : 'solid';
+                const curColor = n?.color || ed?.color || st?.color || vp?.color || 'amber';
+                const curWidth = n?.strokeWidth ?? ed?.strokeWidth ?? st?.width ?? vp?.strokeWidth ?? 2;
+                const curOpacity = n?.opacity ?? ed?.opacity ?? st?.opacity ?? vp?.opacity ?? 1;
+
+                return (
+                  <>
+                    <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-1.5">
+                      <span className="text-[10.5px] font-mono-ui uppercase tracking-wider font-semibold text-[var(--accent)]">
+                        {ctxMenu.kind === 'multi' ? `${selectedMultiRef.current.length} Items` : `${ctxMenu.kind} Properties`}
+                      </span>
+                      <button type="button" onClick={() => setCtxMenu(null)} className="text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer">×</button>
+                    </div>
+
+                    {/* Color + Spectrum */}
+                    <div className="flex flex-col gap-1">
+                      <span className="text-[10px] font-mono-ui uppercase text-[var(--ink-muted)]">Color</span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {COLOR_KEYS.map((ck) => (
+                          <button
+                            key={ck}
+                            type="button"
+                            onClick={() => applyColor(ck)}
+                            title={COLOR_STYLES[ck].label}
+                            className={`w-4.5 h-4.5 rounded-full cursor-pointer border ${
+                              curColor === ck ? 'ring-2 ring-[var(--accent)] scale-110' : 'border-white/25'
+                            }`}
+                            style={{ backgroundColor: ck === 'ink' ? 'var(--ink)' : COLOR_STYLES[ck].stroke }}
+                          />
+                        ))}
+                        <ColorSpectrumPicker
+                          value={resolveCanvasColor(curColor).stroke}
+                          title="Pick custom color from spectrum"
+                          onChange={(hex) => applyColor(hex)}
+                        />
+                      </div>
+                    </div>
+
+                    {/* Border / Line Style: Solid / Dashed / Dotted */}
+                    <div className="flex flex-col gap-1">
+                      <span className="text-[10px] font-mono-ui uppercase text-[var(--ink-muted)]">Line / Border Style</span>
+                      <div className="grid grid-cols-3 gap-1">
+                        {(['solid', 'dashed', 'dotted'] as const).map((bs) => (
+                          <button
+                            key={bs}
+                            type="button"
+                            onClick={() => applyBorderStyle(bs)}
+                            className={`px-2 py-1 rounded-lg border text-[11px] capitalize cursor-pointer ${
+                              curBorderStyle === bs ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] font-medium' : 'border-[var(--border-subtle)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]'
+                            }`}
+                          >
+                            {bs}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Stroke Width */}
+                    <div className="flex flex-col gap-1">
+                      <span className="text-[10px] font-mono-ui uppercase text-[var(--ink-muted)]">Thickness</span>
+                      <div className="flex flex-wrap gap-1">
+                        {[1, 2, 3, 4, 6, 8, 12].map((w) => (
+                          <button
+                            key={w}
+                            type="button"
+                            onClick={() => applyWidth(w)}
+                            className={`px-1.5 py-0.5 rounded border text-[10.5px] font-mono-ui cursor-pointer ${
+                              curWidth === w ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border-subtle)] text-[var(--ink-secondary)]'
+                            }`}
+                          >
+                            {w}px
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Opacity */}
+                    {ctxMenu.kind !== 'multi' ? (
+                      <div className="flex flex-col gap-1">
+                        <span className="text-[10px] font-mono-ui uppercase text-[var(--ink-muted)]">Opacity</span>
+                        <div className="grid grid-cols-4 gap-1">
+                          {[0.25, 0.5, 0.75, 1].map((op) => (
+                            <button
+                              key={op}
+                              type="button"
+                              onClick={() => applyOpacity(op)}
+                              className={`py-0.5 rounded border text-[10.5px] font-mono-ui cursor-pointer ${
+                                Math.abs(curOpacity - op) < 0.05 ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border-subtle)] text-[var(--ink-secondary)]'
+                              }`}
+                            >
+                              {Math.round(op * 100)}%
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ) : null}
+
+                    {/* Node-specific properties */}
+                    {n ? (
+                      <>
+                        {n.type !== 'text' && n.type !== 'icon' && n.type !== 'image' ? (
+                          <button
+                            type="button"
+                            onClick={() => updateNode(n.id, { fill: !n.fill }, true)}
+                            className={`px-2.5 py-1 rounded-lg border text-[11.5px] text-left cursor-pointer ${
+                              n.fill ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border-subtle)] text-[var(--ink-secondary)]'
+                            }`}
+                          >
+                            {n.fill ? '✓ Filled Shape' : 'Fill Shape'}
+                          </button>
+                        ) : null}
+                        {(n.type === 'rect' || n.type === 'sticky' || n.type === 'frame') ? (
+                          <div className="flex flex-col gap-1">
+                            <span className="text-[10px] font-mono-ui uppercase text-[var(--ink-muted)]">Corner Radius</span>
+                            <div className="grid grid-cols-5 gap-1">
+                              {[0, 6, 12, 20, 32].map((rad) => (
+                                <button
+                                  key={rad}
+                                  type="button"
+                                  onClick={() => updateNode(n.id, { cornerRadius: rad }, true)}
+                                  className={`py-0.5 rounded border text-[10px] font-mono-ui cursor-pointer ${
+                                    (n.cornerRadius ?? 12) === rad ? 'border-[var(--accent)] text-[var(--accent)]' : 'border-[var(--border-subtle)] text-[var(--ink-secondary)]'
+                                  }`}
+                                >
+                                  {rad}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        ) : null}
+                        {n.type !== 'icon' && n.type !== 'image' ? (
+                          <div className="flex flex-col gap-1">
+                            <span className="text-[10px] font-mono-ui uppercase text-[var(--ink-muted)]">Text</span>
+                            <div className="flex items-center gap-1 flex-wrap">
+                              {[12, 14, 16, 20, 26].map((fs) => (
+                                <button
+                                  key={fs}
+                                  type="button"
+                                  onClick={() => updateNode(n.id, { fontSize: fs }, true)}
+                                  className={`px-1.5 py-0.5 rounded border text-[10px] font-mono-ui cursor-pointer ${
+                                    (n.fontSize || (n.type === 'text' ? 16 : 13)) === fs ? 'border-[var(--accent)] text-[var(--accent)]' : 'border-[var(--border-subtle)] text-[var(--ink-secondary)]'
+                                  }`}
+                                >
+                                  {fs}
+                                </button>
+                              ))}
+                              <button
+                                type="button"
+                                onClick={() => updateNode(n.id, { fontWeight: n.fontWeight === 'bold' ? 'normal' : 'bold' }, true)}
+                                className={`px-2 py-0.5 rounded border text-[10.5px] font-bold cursor-pointer ${
+                                  n.fontWeight === 'bold' ? 'border-[var(--accent)] text-[var(--accent)]' : 'border-[var(--border-subtle)] text-[var(--ink-secondary)]'
+                                }`}
+                              >
+                                B
+                              </button>
+                              <ColorSpectrumPicker
+                                value={n.textColor || resolveCanvasColor(n.color).text}
+                                title="Custom text color"
+                                onChange={(hex) => updateNode(n.id, { textColor: hex }, false)}
+                              />
+                            </div>
+                          </div>
+                        ) : null}
+                      </>
+                    ) : null}
+
+                    {/* Edge-specific properties */}
+                    {ed ? (
+                      <>
+                        <div className="grid grid-cols-2 gap-1">
+                          {(['bendable', 'curved', 'elbow', 'straight'] as const).map((sty) => (
+                            <button
+                              key={sty}
+                              type="button"
+                              onClick={() => updateEdge(ed.id, { style: sty, ...(sty === 'bendable' ? {} : { bendX: undefined, bendY: undefined }) }, true)}
+                              className={`px-2 py-1 rounded border text-[11px] capitalize cursor-pointer ${
+                                ed.style === sty ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border-subtle)] text-[var(--ink-secondary)]'
+                              }`}
+                            >
+                              {sty}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="grid grid-cols-2 gap-1">
+                          <button
+                            type="button"
+                            onClick={() => updateEdge(ed.id, { arrowEnd: ed.arrowEnd === false ? true : false }, true)}
+                            className={`px-2 py-0.5 rounded border text-[10.5px] cursor-pointer ${ed.arrowEnd !== false ? 'border-[var(--accent)] text-[var(--accent)]' : 'border-[var(--border-subtle)] text-[var(--ink-secondary)]'}`}
+                          >
+                            End →
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => updateEdge(ed.id, { arrowStart: !ed.arrowStart }, true)}
+                            className={`px-2 py-0.5 rounded border text-[10.5px] cursor-pointer ${ed.arrowStart ? 'border-[var(--accent)] text-[var(--accent)]' : 'border-[var(--border-subtle)] text-[var(--ink-secondary)]'}`}
+                          >
+                            ← Start
+                          </button>
+                        </div>
+                      </>
+                    ) : null}
+
+                    {/* Bezier path-specific */}
+                    {vp ? (
+                      <div className="grid grid-cols-2 gap-1">
+                        <button
+                          type="button"
+                          onClick={() => updateVectorPath(vp.id, { fill: !vp.fill }, true)}
+                          className={`px-2 py-1 rounded border text-[11px] cursor-pointer ${vp.fill ? 'border-[var(--accent)] text-[var(--accent)]' : 'border-[var(--border-subtle)] text-[var(--ink-secondary)]'}`}
+                        >
+                          {vp.fill ? '✓ Filled' : 'Fill'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => updateVectorPath(vp.id, { closed: !vp.closed }, true)}
+                          className={`px-2 py-1 rounded border text-[11px] cursor-pointer ${vp.closed ? 'border-[var(--accent)] text-[var(--accent)]' : 'border-[var(--border-subtle)] text-[var(--ink-secondary)]'}`}
+                        >
+                          {vp.closed ? '✓ Closed' : 'Close Path'}
+                        </button>
+                      </div>
+                    ) : null}
+
+                    {/* Actions */}
+                    <div className="pt-1.5 border-t border-[var(--border-subtle)] flex flex-col gap-0.5">
+                      {(n || st || vp) ? (
+                        <div className="grid grid-cols-2 gap-1 mb-0.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (n) applyLayerOrder('node', n.id, 'front');
+                              else if (st) applyLayerOrder('stroke', st.id, 'front');
+                              else if (vp) applyLayerOrder('path', vp.id, 'front');
+                              setCtxMenu(null);
+                            }}
+                            className="inline-flex items-center justify-center gap-1 px-2 py-1 rounded hover:bg-[var(--bg-hover)] text-[var(--ink-secondary)] text-[11px] cursor-pointer"
+                          >
+                            <BringToFront className="w-3.5 h-3.5" /> Front
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (n) applyLayerOrder('node', n.id, 'back');
+                              else if (st) applyLayerOrder('stroke', st.id, 'back');
+                              else if (vp) applyLayerOrder('path', vp.id, 'back');
+                              setCtxMenu(null);
+                            }}
+                            className="inline-flex items-center justify-center gap-1 px-2 py-1 rounded hover:bg-[var(--bg-hover)] text-[var(--ink-secondary)] text-[11px] cursor-pointer"
+                          >
+                            <SendToBack className="w-3.5 h-3.5" /> Back
+                          </button>
+                        </div>
+                      ) : null}
+                      {n ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            updateNode(n.id, { locked: !n.locked }, true);
+                            setCtxMenu(null);
+                          }}
+                          className="inline-flex items-center gap-2 px-2 py-1 rounded hover:bg-[var(--bg-hover)] text-[var(--ink)] text-left cursor-pointer"
+                        >
+                          {n.locked ? <Unlock className="w-3.5 h-3.5 text-[var(--accent)]" /> : <Lock className="w-3.5 h-3.5" />}
+                          {n.locked ? 'Unlock position' : 'Lock position'}
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          copySelectionToClipboard();
+                          setCtxMenu(null);
+                        }}
+                        className="inline-flex items-center gap-2 px-2 py-1 rounded hover:bg-[var(--bg-hover)] text-[var(--ink)] text-left cursor-pointer"
+                      >
+                        <Copy className="w-3.5 h-3.5" /> Copy (Ctrl+C)
+                      </button>
+                      {clipboardRef.current ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            pasteClipboardElements();
+                            setCtxMenu(null);
+                          }}
+                          className="inline-flex items-center gap-2 px-2 py-1 rounded hover:bg-[var(--bg-hover)] text-[var(--ink)] text-left cursor-pointer"
+                        >
+                          <ClipboardPaste className="w-3.5 h-3.5" /> Paste (Ctrl+V)
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (n) duplicateNode(n.id);
+                          else if (st) duplicateStroke(st.id);
+                          else if (vp) duplicateVectorPath(vp.id);
+                          else if (ctxMenu.kind === 'multi') {
+                            copySelectionToClipboard();
+                            pasteClipboardElements();
+                          }
+                          setCtxMenu(null);
+                        }}
+                        className="inline-flex items-center gap-2 px-2 py-1 rounded hover:bg-[var(--bg-hover)] text-[var(--ink)] text-left cursor-pointer"
+                      >
+                        <Copy className="w-3.5 h-3.5 text-[var(--accent)]" /> Duplicate (Alt+Drag)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (ctxMenu.kind === 'multi') {
+                            const delSet = new Set(selectedMultiRef.current);
+                            const cur = dataRef.current;
+                            commit({
+                              ...cur,
+                              nodes: cur.nodes.filter((x) => !delSet.has(x.id)),
+                              edges: cur.edges.filter((x) => !delSet.has(x.id)),
+                              strokes: cur.strokes.filter((x) => !delSet.has(x.id)),
+                              paths: (cur.paths || []).filter((x) => !delSet.has(x.id)),
+                            });
+                            setSelectedMultiIds([]);
+                          } else if (n) deleteNode(n.id);
+                          else if (ed) deleteEdge(ed.id);
+                          else if (st) deleteStroke(st.id);
+                          else if (vp) deleteVectorPath(vp.id);
+                          setCtxMenu(null);
+                        }}
+                        className="inline-flex items-center gap-2 px-2 py-1 rounded hover:bg-red-500/15 text-[var(--danger)] text-left cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" /> Delete
+                      </button>
+                    </div>
+                  </>
+                );
+              })()}
+            </div>,
+            document.body
+          )
+        : null}
     </>
   );
 }
@@ -2829,18 +3755,26 @@ function renderNodeVisual(
   onChange: (val: string) => void,
   onBlur: () => void
 ) {
-  const dash = node.dashed ? '5 4' : undefined;
+  const dash = dashArrayFor(node.borderStyle, node.dashed);
+  const bStyle = cssBorderStyleFor(node.borderStyle, node.dashed);
   const sw = node.strokeWidth || 2;
   const fill = node.fill ? cs.fillBg : 'transparent';
+  const rad = node.cornerRadius !== undefined ? `${node.cornerRadius}px` : undefined;
+  const txtStyle: React.CSSProperties = {
+    color: node.textColor || cs.text,
+    fontSize: node.fontSize ? `${node.fontSize}px` : undefined,
+    fontWeight: node.fontWeight === 'bold' ? 700 : node.fontWeight === 'semibold' ? 600 : undefined,
+    textAlign: node.textAlign || undefined,
+  };
 
   switch (node.type) {
     case 'text':
       return (
         <div className={`w-full h-full flex items-start px-1 py-0.5 rounded ${isSel ? 'ring-1 ring-[var(--accent)]' : ''}`}>
           {isEditing ? (
-            <textarea autoFocus value={node.text || ''} onBlur={onBlur} onChange={(e) => onChange(e.target.value)} className="w-full h-full bg-transparent border-0 outline-none resize-none font-medium" style={{ color: cs.text, fontSize: `${node.fontSize || 16}px` }} />
+            <textarea autoFocus value={node.text || ''} onBlur={onBlur} onChange={(e) => onChange(e.target.value)} className="w-full h-full bg-transparent border-0 outline-none resize-none font-medium" style={{ ...txtStyle, fontSize: `${node.fontSize || 16}px` }} />
           ) : (
-            <div className="w-full h-full whitespace-pre-wrap break-words font-medium leading-snug" style={{ color: cs.text, fontSize: `${node.fontSize || 16}px` }}>
+            <div className="w-full h-full whitespace-pre-wrap break-words font-medium leading-snug" style={{ ...txtStyle, fontSize: `${node.fontSize || 16}px` }}>
               {node.text || 'Text'}
             </div>
           )}
@@ -2850,12 +3784,12 @@ function renderNodeVisual(
       return (
         <div
           className={`w-full h-full rounded-xl p-3 border shadow-sm flex items-start ${isSel ? 'ring-2 ring-[var(--accent)]' : ''}`}
-          style={{ backgroundColor: cs.stickyBg, borderColor: cs.stroke, borderStyle: node.dashed ? 'dashed' : 'solid', borderWidth: `${sw}px`, backdropFilter: 'blur(6px)' }}
+          style={{ backgroundColor: cs.stickyBg, borderColor: cs.stroke, borderStyle: bStyle, borderWidth: `${sw}px`, borderRadius: rad, backdropFilter: 'blur(6px)' }}
         >
           {isEditing ? (
-            <textarea autoFocus value={node.text || ''} onBlur={onBlur} onChange={(e) => onChange(e.target.value)} className="w-full h-full bg-transparent border-0 outline-none resize-none text-[13.5px] leading-snug text-[var(--ink)]" />
+            <textarea autoFocus value={node.text || ''} onBlur={onBlur} onChange={(e) => onChange(e.target.value)} className="w-full h-full bg-transparent border-0 outline-none resize-none text-[13.5px] leading-snug text-[var(--ink)]" style={node.textColor || node.fontSize ? txtStyle : undefined} />
           ) : (
-            <div className="w-full h-full whitespace-pre-wrap break-words text-[13.5px] leading-snug text-[var(--ink)]">{node.text}</div>
+            <div className="w-full h-full whitespace-pre-wrap break-words text-[13.5px] leading-snug text-[var(--ink)]" style={node.textColor || node.fontSize ? txtStyle : undefined}>{node.text}</div>
           )}
         </div>
       );
@@ -2863,12 +3797,12 @@ function renderNodeVisual(
       return (
         <div
           className={`w-full h-full rounded-2xl p-2.5 flex items-start pointer-events-none ${isSel ? 'ring-2 ring-[var(--accent)]' : ''}`}
-          style={{ border: `${sw}px dashed ${cs.stroke}`, backgroundColor: node.fill ? cs.fillBg : 'rgba(255,255,255,0.015)' }}
+          style={{ border: `${sw}px ${bStyle} ${cs.stroke}`, borderRadius: rad, backgroundColor: node.fill ? cs.fillBg : 'rgba(255,255,255,0.015)' }}
         >
           {isEditing ? (
-            <input autoFocus type="text" value={node.text || ''} onBlur={onBlur} onChange={(e) => onChange(e.target.value)} className="bg-transparent border-0 outline-none text-[11.5px] font-semibold uppercase tracking-wider pointer-events-auto" style={{ color: cs.text }} />
+            <input autoFocus type="text" value={node.text || ''} onBlur={onBlur} onChange={(e) => onChange(e.target.value)} className="bg-transparent border-0 outline-none text-[11.5px] font-semibold uppercase tracking-wider pointer-events-auto" style={txtStyle} />
           ) : (
-            <span className="text-[11.5px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded bg-[var(--bg-canvas)]/80 pointer-events-auto cursor-move" style={{ color: cs.text }}>
+            <span className="text-[11.5px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded bg-[var(--bg-canvas)]/80 pointer-events-auto cursor-move" style={txtStyle}>
               {node.text || 'Frame'}
             </span>
           )}
@@ -2876,20 +3810,20 @@ function renderNodeVisual(
       );
     case 'rect':
       return (
-        <div className={`w-full h-full rounded-xl flex items-center justify-center px-3 ${isSel ? 'ring-2 ring-[var(--accent)]' : ''}`} style={{ backgroundColor: fill, border: `${sw}px ${node.dashed ? 'dashed' : 'solid'} ${cs.stroke}` }}>
-          <ShapeLabel editing={isEditing} text={node.text || ''} onChange={onChange} onBlur={onBlur} />
+        <div className={`w-full h-full rounded-xl flex items-center justify-center px-3 ${isSel ? 'ring-2 ring-[var(--accent)]' : ''}`} style={{ backgroundColor: fill, border: `${sw}px ${bStyle} ${cs.stroke}`, borderRadius: rad }}>
+          <ShapeLabel editing={isEditing} text={node.text || ''} onChange={onChange} onBlur={onBlur} style={node.textColor || node.fontSize || node.fontWeight ? txtStyle : undefined} />
         </div>
       );
     case 'pill':
       return (
-        <div className={`w-full h-full rounded-full flex items-center justify-center px-4 ${isSel ? 'ring-2 ring-[var(--accent)]' : ''}`} style={{ backgroundColor: fill, border: `${sw}px ${node.dashed ? 'dashed' : 'solid'} ${cs.stroke}` }}>
-          <ShapeLabel editing={isEditing} text={node.text || ''} onChange={onChange} onBlur={onBlur} />
+        <div className={`w-full h-full rounded-full flex items-center justify-center px-4 ${isSel ? 'ring-2 ring-[var(--accent)]' : ''}`} style={{ backgroundColor: fill, border: `${sw}px ${bStyle} ${cs.stroke}` }}>
+          <ShapeLabel editing={isEditing} text={node.text || ''} onChange={onChange} onBlur={onBlur} style={node.textColor || node.fontSize || node.fontWeight ? txtStyle : undefined} />
         </div>
       );
     case 'ellipse':
       return (
-        <div className={`w-full h-full rounded-full flex items-center justify-center px-3 ${isSel ? 'ring-2 ring-[var(--accent)]' : ''}`} style={{ backgroundColor: fill, border: `${sw}px ${node.dashed ? 'dashed' : 'solid'} ${cs.stroke}` }}>
-          <ShapeLabel editing={isEditing} text={node.text || ''} onChange={onChange} onBlur={onBlur} />
+        <div className={`w-full h-full rounded-full flex items-center justify-center px-3 ${isSel ? 'ring-2 ring-[var(--accent)]' : ''}`} style={{ backgroundColor: fill, border: `${sw}px ${bStyle} ${cs.stroke}` }}>
+          <ShapeLabel editing={isEditing} text={node.text || ''} onChange={onChange} onBlur={onBlur} style={node.textColor || node.fontSize || node.fontWeight ? txtStyle : undefined} />
         </div>
       );
     case 'diamond':
@@ -3025,12 +3959,14 @@ function ShapeLabel({
   onChange,
   onBlur,
   maxWidth = '92%',
+  style,
 }: {
   editing: boolean;
   text: string;
   onChange: (val: string) => void;
   onBlur: () => void;
   maxWidth?: string;
+  style?: React.CSSProperties;
 }) {
   if (editing) {
     return (
@@ -3043,13 +3979,13 @@ function ShapeLabel({
           if (e.key === 'Enter' || e.key === 'Escape') onBlur();
         }}
         onChange={(e) => onChange(e.target.value)}
-        style={{ maxWidth }}
+        style={{ maxWidth, ...style }}
         className="relative z-10 w-full bg-transparent border-0 outline-none text-center text-[13px] font-medium text-[var(--ink)]"
       />
     );
   }
   return (
-    <span style={{ maxWidth }} className="relative z-10 text-center text-[13px] font-medium text-[var(--ink)] truncate px-1">
+    <span style={{ maxWidth, ...style }} className="relative z-10 text-center text-[13px] font-medium text-[var(--ink)] truncate px-1">
       {text}
     </span>
   );

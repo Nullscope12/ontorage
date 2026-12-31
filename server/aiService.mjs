@@ -624,8 +624,8 @@ async function callGeminiChat(apiKey, modelId, systemPrompt, messages, attachmen
   const body = {
     contents,
     generationConfig: {
-      temperature: jsonMode ? 0.35 : 0.7,
-      maxOutputTokens: 4096,
+      temperature: jsonMode ? 0.25 : 0.7,
+      maxOutputTokens: jsonMode ? 8192 : 4096,
       ...(jsonMode ? { responseMimeType: 'application/json' } : {}),
     },
   };
@@ -659,7 +659,7 @@ async function callGeminiChat(apiKey, modelId, systemPrompt, messages, attachmen
   return reply;
 }
 
-async function callOpenAiCompatibleChat(endpoint, apiKey, modelId, systemPrompt, messages, extraHeaders = {}, attachments = []) {
+async function callOpenAiCompatibleChat(endpoint, apiKey, modelId, systemPrompt, messages, extraHeaders = {}, attachments = [], jsonMode = false) {
   const lastUserIdx = messages.reduce((acc, m, idx) => (m.role !== 'assistant' ? idx : acc), -1);
   const hasImages = Array.isArray(attachments) && attachments.some((a) => a.kind === 'image' && a.dataUrl);
   const chatMessages = [];
@@ -695,8 +695,8 @@ async function callOpenAiCompatibleChat(endpoint, apiKey, modelId, systemPrompt,
     body: JSON.stringify({
       model: modelId,
       messages: chatMessages,
-      temperature: 0.7,
-      max_tokens: 4096,
+      temperature: jsonMode ? 0.25 : 0.7,
+      max_tokens: jsonMode ? 8192 : 4096,
     }),
     signal: AbortSignal.timeout(35_000),
   });
@@ -741,7 +741,8 @@ async function invokeModel(candidate, systemPrompt, messages, attachments = [], 
       systemPrompt,
       messages,
       {},
-      attachments
+      attachments,
+      jsonMode
     );
   }
   if (!key) {
@@ -760,7 +761,8 @@ async function invokeModel(candidate, systemPrompt, messages, attachments = [], 
       systemPrompt,
       messages,
       { 'HTTP-Referer': 'http://localhost:3001', 'X-Title': 'Ontorage' },
-      attachments
+      attachments,
+      jsonMode
     );
   }
   return callOpenAiCompatibleChat(
@@ -770,7 +772,8 @@ async function invokeModel(candidate, systemPrompt, messages, attachments = [], 
     systemPrompt,
     messages,
     {},
-    attachments
+    attachments,
+    jsonMode
   );
 }
 
@@ -913,11 +916,10 @@ export async function runAiChat({
 
   const ts = nowIso();
   const userMsgId = uid('msg');
+  // Do NOT insert user message before LLM responds — only persist cleanly together when successful
+  // (prevents failed attempts from leaving orphaned user prompts in SQLite history!)
   const storedAtts = summarizeAttachmentsForStorage(safeAtts);
   const userMeta = storedAtts.length ? { attachments: storedAtts } : {};
-  db.prepare(
-    `INSERT INTO ai_messages (id, chat_id, role, content, meta_json, created_at) VALUES (?, ?, 'user', ?, ?, ?)`
-  ).run(userMsgId, activeChatId, cleanMsg, JSON.stringify(userMeta), ts);
 
   // Update chat title if it was still "New chat"
   const chatRow = db.prepare('SELECT title FROM ai_chats WHERE id = ?').get(activeChatId);
@@ -981,8 +983,20 @@ export async function runAiChat({
     throw new Error('No available free AI models found. Check your API keys or click Refresh Models.');
   }
 
-  // Keep last 12 messages for multi-turn context
-  const history = getAiChatMessages(activeChatId).slice(-12);
+  // Keep clean alternating turns only (skip any legacy orphaned unanswered user rows from old failures!)
+  const rawHistory = getAiChatMessages(activeChatId).slice(-14);
+  const cleanHistory = [];
+  for (let idx = 0; idx < rawHistory.length; idx += 1) {
+    const msg = rawHistory[idx];
+    if (msg.role === 'user' && (idx === rawHistory.length - 1 || rawHistory[idx + 1].role !== 'assistant')) {
+      continue;
+    }
+    cleanHistory.push(msg);
+  }
+  const history = [
+    ...cleanHistory.slice(-10),
+    { id: userMsgId, chatId: activeChatId, role: 'user', content: cleanMsg, meta: userMeta, createdAt: ts },
+  ];
   const systemPrompt = buildSystemPrompt(contextText);
   const fallbackTrail = [];
 
@@ -1019,6 +1033,9 @@ export async function runAiChat({
   const assistantId = uid('msg');
   const ats = nowIso();
   const meta = { fallbackTrail, ...(actions.length ? { actions } : {}) };
+  db.prepare(
+    `INSERT INTO ai_messages (id, chat_id, role, content, meta_json, created_at) VALUES (?, ?, 'user', ?, ?, ?)`
+  ).run(userMsgId, activeChatId, cleanMsg, JSON.stringify(userMeta), ts);
   db.prepare(
     `INSERT INTO ai_messages (id, chat_id, role, content, provider, model_id, model_name, latency_ms, meta_json, created_at)
      VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?)`
@@ -1090,59 +1107,211 @@ function extractJsonObject(raw = '') {
   return null;
 }
 
-// Deterministic fallback parser: extracts real items directly from selected text/table/bullets
-// so users NEVER get a generic "Discover / Plan / Execute / Review" placeholder!
-function deriveItemsFromText(contextText = '', prompt = '') {
-  const src = String(contextText || '')
-    .replace(/^USER SELECTED DATA \/ ASSET:\s*/i, '')
-    .replace(/\[id:[^\]]+\]\s*/g, '')
+// Convert raw HTML tables & strip HTML comments so AI visualizers see clean structured rows (never "IDNameAgeSalary"!)
+function htmlToReadableText(raw = '') {
+  let s = String(raw || '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/&lt;!--[\s\S]*?--&gt;/gi, '')
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<script[\s\S]*?<\/script>/gi, '');
+  if (/<table\b/i.test(s) || /<tr\b/i.test(s)) {
+    s = s.replace(/<tr[^>]*>([\s\S]*?)<\/tr>/gi, (_m, rowInner) => {
+      const cells = [];
+      rowInner.replace(/<(?:th|td)[^>]*>([\s\S]*?)<\/(?:th|td)>/gi, (_cm, cellInner) => {
+        const cleanCell = cellInner
+          .replace(/<[^>]+>/g, ' ')
+          .replace(/&nbsp;/gi, ' ')
+          .replace(/&amp;/gi, '&')
+          .replace(/&lt;/gi, '<')
+          .replace(/&gt;/gi, '>')
+          .replace(/\s+/g, ' ')
+          .trim();
+        cells.push(cleanCell);
+        return '';
+      });
+      return cells.length ? `| ${cells.join(' | ')} |\n` : '';
+    });
+  }
+  s = s
+    .replace(/<\/(?:td|th)>/gi, ' | ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:div|p|li|h[1-6])>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/\n{3,}/g, '\n\n')
     .trim();
-  const rawLines = (src || String(prompt || ''))
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l && !/^(ACTIVE PAGE|ACTIVE THEME|USER SELECTED DATA(?:\s*\/\s*ASSET)?|PLANNER TASKS|MEDIA VAULT):/i.test(l) && !/^---/.test(l));
+  return s;
+}
 
-  // Detect markdown table header row (line immediately before | --- | --- |) so we skip it cleanly!
-  const skipIndices = new Set();
-  for (let i = 0; i < rawLines.length; i += 1) {
-    if (/^\|[\s\-:|]+\|$/.test(rawLines[i])) {
-      skipIndices.add(i);
-      if (i > 0 && rawLines[i - 1].startsWith('|') && rawLines[i - 1].endsWith('|')) {
-        skipIndices.add(i - 1);
+function detectUnitFromText(text = '') {
+  const s = String(text || '');
+  if (/₹/.test(s)) return '₹';
+  if (/\$/.test(s)) return '$';
+  if (/€/.test(s)) return '€';
+  if (/£/.test(s)) return '£';
+  if (/\d\s*%/.test(s)) return '%';
+  return '';
+}
+
+// Extract the largest contiguous structured table (Markdown pipe table, un-piped `a | b | c`, or TSV)
+// preserving EVERY row (up to 100) and EVERY column (up to 16) so large tables never lose data!
+function extractFullTableFromText(text = '') {
+  const clean = htmlToReadableText(text);
+  if (!clean) return null;
+  const rawLines = clean.split(/\r?\n/).map((l) => l.trim());
+
+  const splitPipe = (line) => {
+    let t = line;
+    if (t.startsWith('|')) t = t.slice(1);
+    if (t.endsWith('|')) t = t.slice(0, -1);
+    return t.split('|').map((c) => c.trim());
+  };
+
+  // Scan contiguous pipe-table blocks (requires >= 1 pipe and >= 2 cells)
+  const blocks = [];
+  let cur = [];
+  for (const line of rawLines) {
+    const isMeta = /^(ACTIVE PAGE|ACTIVE THEME|USER SELECTED DATA|PLANNER TASKS|MEDIA VAULT|HTML Widget source|---)/i.test(line);
+    if (!isMeta && line.includes('|') && splitPipe(line).length >= 2) {
+      cur.push(line);
+    } else if (cur.length > 0) {
+      blocks.push(cur);
+      cur = [];
+    }
+  }
+  if (cur.length > 0) blocks.push(cur);
+
+  // Fallback to TSV block if no pipe table with >= 2 rows
+  let best = blocks.filter((b) => b.length >= 2).sort((a, b) => b.length - a.length)[0] || null;
+  let mode = 'pipe';
+  if (!best) {
+    const tsvBlocks = [];
+    let tCur = [];
+    for (const line of rawLines) {
+      if (line.includes('\t') && line.split('\t').length >= 2) tCur.push(line);
+      else if (tCur.length > 0) {
+        tsvBlocks.push(tCur);
+        tCur = [];
+      }
+    }
+    if (tCur.length > 0) tsvBlocks.push(tCur);
+    best = tsvBlocks.filter((b) => b.length >= 2).sort((a, b) => b.length - a.length)[0] || null;
+    mode = 'tsv';
+  }
+  if (!best) return null;
+
+  const parseRow = (line) => (mode === 'pipe' ? splitPipe(line) : line.split('\t').map((c) => c.trim()));
+  const filtered = best.filter((l) => !/^\|?[\s\-:|]+\|?$/.test(l));
+  if (filtered.length < 2) return null;
+
+  const parsed = filtered.map(parseRow);
+  const colCount = Math.min(16, Math.max(...parsed.map((r) => r.length)));
+  if (colCount < 2) return null;
+
+  const headers = Array.from({ length: colCount }, (_, ci) => parsed[0][ci] || `Col ${ci + 1}`);
+  const rows = parsed.slice(1, 101).map((r) =>
+    Array.from({ length: colCount }, (_, ci) => String(r[ci] ?? '').slice(0, 120))
+  ).filter((r) => r.some((c) => c.trim().length > 0));
+
+  if (rows.length === 0) return null;
+  return { headers, rows };
+}
+
+function findBestTableColumns(table) {
+  const { headers, rows } = table;
+  const colCount = headers.length;
+  const isSeqId = (ci) => {
+    const h = String(headers[ci] || '').toLowerCase();
+    const vals = rows.map((r) => String(r[ci] || '').trim()).filter(Boolean);
+    const allInts = vals.length > 0 && vals.every((v) => /^\d+$/.test(v));
+    if (allInts && /^(id|sr\.?\s*no\.?|no\.?|#|index|rank|row)$/i.test(h)) return true;
+    return allInts && ci === 0 && vals.length >= 2 && Number(vals[0]) === 1 && Number(vals[1]) === 2;
+  };
+  const isCurrOrPct = (s) => /^[₹$€£]\s*-?\d[\d,]*(\.\d+)?$/.test(s) || /^-?\d[\d,]*(\.\d+)?\s*%$/.test(s);
+  const isNum = (s) => /^-?\d[\d,]*(\.\d+)?$/.test(String(s || '').replace(/[₹$€£,\s%]/g, '')) && /\d/.test(String(s || ''));
+
+  // Pick best numeric column: rightmost currency/percent column first, else rightmost numeric non-ID column
+  let numIdx = -1;
+  for (let ci = colCount - 1; ci >= 0; ci -= 1) {
+    const nonEmpty = rows.map((r) => r[ci]).filter(Boolean);
+    if (nonEmpty.length && nonEmpty.filter(isCurrOrPct).length >= Math.max(1, nonEmpty.length * 0.5)) {
+      numIdx = ci;
+      break;
+    }
+  }
+  if (numIdx === -1) {
+    for (let ci = colCount - 1; ci >= 0; ci -= 1) {
+      if (isSeqId(ci)) continue;
+      const nonEmpty = rows.map((r) => r[ci]).filter(Boolean);
+      if (nonEmpty.length && nonEmpty.filter(isNum).length >= Math.max(1, nonEmpty.length * 0.5)) {
+        numIdx = ci;
+        break;
       }
     }
   }
-  const lines = rawLines.filter((_, idx) => !skipIndices.has(idx));
+
+  // Pick best label column (skip sequential ID column when another text column exists)
+  let labelIdx = 0;
+  if (isSeqId(0) && colCount >= 2) {
+    for (let ci = 1; ci < colCount; ci += 1) {
+      if (ci !== numIdx) {
+        labelIdx = ci;
+        break;
+      }
+    }
+  }
+  return { labelIdx, numIdx };
+}
+
+// Deterministic fallback parser: extracts ALL real rows & columns directly from selected text/table/bullets
+// so users NEVER get truncated 16-row charts or generic "Discover / Plan / Execute / Review" placeholders!
+function deriveItemsFromText(contextText = '', prompt = '') {
+  const fullTable = extractFullTableFromText(contextText) || extractFullTableFromText(prompt);
+  if (fullTable && fullTable.rows.length > 0) {
+    const { labelIdx, numIdx } = findBestTableColumns(fullTable);
+    return fullTable.rows.slice(0, 50).map((cells, idx) => {
+      const rawNum = numIdx >= 0 ? String(cells[numIdx] || '').replace(/[^0-9.-]/g, '') : '';
+      const val = rawNum !== '' && Number.isFinite(Number(rawNum)) ? Number(rawNum) : undefined;
+      const extraDetails = fullTable.headers
+        .map((h, ci) => {
+          if (ci === labelIdx || ci === numIdx || !cells[ci]) return null;
+          return `${h}: ${cells[ci]}`;
+        })
+        .filter(Boolean)
+        .join(' · ')
+        .slice(0, 180);
+      return {
+        id: `vi_${idx + 1}`,
+        label: String(cells[labelIdx] || `Row ${idx + 1}`).slice(0, 52),
+        detail: extraDetails,
+        value: val,
+        quadrant: ['tl', 'tr', 'bl', 'br'][idx % 4],
+      };
+    });
+  }
+
+  const src = htmlToReadableText(contextText).trim();
+  const rawLines = (src || htmlToReadableText(prompt))
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !/^(ACTIVE PAGE|ACTIVE THEME|USER SELECTED DATA(?:\s*\/\s*ASSET)?|PLANNER TASKS|MEDIA VAULT|HTML Widget source|Create a visual chart):/i.test(l) && !/^---/.test(l));
 
   const out = [];
-  for (const line of lines) {
-    if (out.length >= 10) break;
-    // Pipe table row: | Label | Val | Detail |
-    if (line.startsWith('|') && line.endsWith('|')) {
-      const cells = line.slice(1, -1).split('|').map((c) => c.trim()).filter(Boolean);
-      if (cells.length >= 2 && !/^(name|item|metric|deliverable|title|column|col|objective|habit|option|feature|header)/i.test(cells[0])) {
-        const numCell = cells.find((c) => /^[$€£₹]?\s*-?\d[\d,]*(\.\d+)?\s*%?$/.test(c));
-        const val = numCell ? Number(numCell.replace(/[^0-9.-]/g, '')) : undefined;
-        out.push({
-          id: `vi_${out.length + 1}`,
-          label: cells[0].slice(0, 48),
-          detail: cells.slice(1).filter((c) => c !== numCell).join(' · ').slice(0, 100),
-          value: Number.isFinite(val) ? val : undefined,
-          quadrant: ['tl', 'tr', 'bl', 'br'][out.length % 4],
-        });
-      }
-      continue;
-    }
-    const clean = line.replace(/^(?:[-*•]+|\d+[.)]|\[[ xX]\])\s*/, '').replace(/^[A-Z0-9_]+:\s*/i, '').trim();
+  for (let li = 0; li < rawLines.length; li += 1) {
+    const line = rawLines[li];
+    if (out.length >= 40) break;
+    const clean = line.replace(/^(?:[-*•]+|\d+[.)]|\[[ xX]\])\s*/, '').replace(/^\[id:[^\]]+\]\s*/i, '').replace(/^[A-Z0-9_]+:\s*/i, '').trim();
     if (!clean || clean.length < 2) continue;
-    // Key: Value or Key - Detail
     const kv = clean.match(/^([^:—–-]{2,44})\s*[:—–-]\s*(.+)$/);
     if (kv) {
       const numMatch = kv[2].match(/(-?\d[\d,]*(?:\.\d+)?)/);
       out.push({
         id: `vi_${out.length + 1}`,
         label: kv[1].trim().slice(0, 48),
-        detail: kv[2].trim().slice(0, 110),
+        detail: kv[2].trim().slice(0, 130),
         value: numMatch ? Number(numMatch[1].replace(/,/g, '')) : undefined,
         quadrant: ['tl', 'tr', 'bl', 'br'][out.length % 4],
       });
@@ -1153,7 +1322,7 @@ function deriveItemsFromText(contextText = '', prompt = '') {
       out.push({
         id: `vi_${out.length + 1}`,
         label,
-        detail: words.length > 4 ? words.slice(4).join(' ').slice(0, 110) : '',
+        detail: words.length > 4 ? words.slice(4).join(' ').slice(0, 130) : '',
         value: numMatch ? Number(numMatch[1].replace(/,/g, '')) : undefined,
         quadrant: ['tl', 'tr', 'bl', 'br'][out.length % 4],
       });
@@ -1162,10 +1331,197 @@ function deriveItemsFromText(contextText = '', prompt = '') {
   return out;
 }
 
+function formatStatVal(val, unit = '') {
+  if (!Number.isFinite(val)) return '—';
+  const abs = Math.abs(val);
+  const str = abs >= 1_000_000 ? `${(val / 1_000_000).toFixed(1)}M` : abs >= 10_000 ? `${(val / 1_000).toFixed(1)}K` : Number.isInteger(val) ? val.toLocaleString() : val.toFixed(1);
+  return unit === '₹' || unit === '$' || unit === '€' || unit === '£' ? `${unit}${str}` : `${str}${unit}`;
+}
+
+function deriveDeckFromText(contextText = '', prompt = '', options = {}) {
+  const theme = VALID_DECK_THEMES.has(options.theme) ? options.theme : 'dark_studio';
+  const cleanCtx = htmlToReadableText(contextText || '');
+  const pageTitleMatch = cleanCtx.match(/ACTIVE PAGE:\s*"([^"]+)"/i);
+  const firstHeadingMatch = cleanCtx.match(/(?:^|\n)\s*\[id:[^\]]+\]\s*H[1-4]:\s*(.+)/i) || cleanCtx.match(/(?:^|\n)#+\s*(.+)/);
+  const cleanedPrompt = htmlToReadableText(prompt).replace(/^(?:build|create|make)\s+(?:a|an)\s+(?:\d+-slide\s+)?(?:presentation|deck|slides?)\s*(?:from|based on|about|for)?\s*/i, '').replace(/["']/g, '').trim();
+  const title = (pageTitleMatch?.[1] || firstHeadingMatch?.[1] || cleanedPrompt || 'Presentation Deck').slice(0, 72);
+
+  const tbl = extractFullTableFromText(contextText) || extractFullTableFromText(prompt);
+  const unit = detectUnitFromText(cleanCtx || prompt);
+
+  // Parse real sections (headings + paragraphs/bullets) out of the user's page/selection
+  const rawLines = cleanCtx
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !/^(ACTIVE THEME|ACTIVE PAGE|USER SELECTED DATA|PLANNER TASKS|MEDIA VAULT|HTML Widget source):/i.test(l) && !/^---/.test(l) && !/^\|?[\s\-:|]+\|?$/.test(l));
+
+  const sections = [];
+  let curSec = null;
+  for (const line of rawLines) {
+    if (line.includes('|') && line.split('|').length >= 3) continue; // handled via tbl
+    const blkMatch = line.match(/^\[id:[^\]]+\]\s*([A-Z0-9_]+):\s*(.*)$/i);
+    const kind = blkMatch ? blkMatch[1].toUpperCase() : '';
+    const body = (blkMatch ? blkMatch[2] : line).replace(/^(?:[-*•]+|\d+[.)]|\[[ xX]\])\s*/, '').trim();
+    if (!body || body === 'TABLE:' || body === 'DIVIDER:' || body === 'IMAGE:' || body === 'EMBED:') continue;
+    if (/^H[1-4]$/.test(kind) || /^#{1,4}\s/.test(line)) {
+      const heading = body.replace(/^#+\s*/, '').slice(0, 72);
+      if (heading) {
+        curSec = { heading, bullets: [] };
+        sections.push(curSec);
+      }
+    } else {
+      if (!curSec) {
+        curSec = { heading: 'Key Points', bullets: [] };
+        sections.push(curSec);
+      }
+      curSec.bullets.push(body.slice(0, 175));
+    }
+  }
+
+  const slides = [];
+  slides.push({
+    id: 'sl_1',
+    layout: 'title',
+    kicker: options.audience ? `FOR ${String(options.audience).toUpperCase()}` : 'PRESENTATION',
+    title,
+    subtitle: [
+      sections.length ? `${sections.length} section${sections.length > 1 ? 's' : ''}` : null,
+      tbl ? `${tbl.rows.length} records × ${tbl.headers.length} columns` : null,
+    ].filter(Boolean).join(' · ') || 'Prepared from your workspace notes',
+    speakerNotes: `Introduce "${title}" and outline the key points covered in this deck.`,
+  });
+
+  // Real KPI stats slide when a numeric table is present
+  if (tbl) {
+    const { labelIdx, numIdx } = findBestTableColumns(tbl);
+    if (numIdx >= 0) {
+      const nums = tbl.rows.map((r) => Number(String(r[numIdx] || '').replace(/[^0-9.-]/g, ''))).filter((v) => Number.isFinite(v));
+      if (nums.length > 0) {
+        const total = nums.reduce((s, v) => s + v, 0);
+        const avg = total / nums.length;
+        const max = Math.max(...nums);
+        const maxIdx = tbl.rows.findIndex((r) => Number(String(r[numIdx] || '').replace(/[^0-9.-]/g, '')) === max);
+        slides.push({
+          id: `sl_${slides.length + 1}`,
+          layout: 'stats',
+          kicker: 'DATA SNAPSHOT',
+          title: `${tbl.headers[numIdx]} Overview`,
+          subtitle: `Computed from all ${tbl.rows.length} rows`,
+          stats: [
+            { label: 'Records', value: String(tbl.rows.length) },
+            { label: `Total ${tbl.headers[numIdx]}`, value: formatStatVal(total, unit) },
+            { label: `Average ${tbl.headers[numIdx]}`, value: formatStatVal(avg, unit) },
+            { label: maxIdx >= 0 ? `Top: ${tbl.rows[maxIdx][labelIdx]}` : `Peak ${tbl.headers[numIdx]}`, value: formatStatVal(max, unit) },
+          ].slice(0, 4),
+          speakerNotes: `Walk through totals and standout values across all ${tbl.rows.length} records.`,
+        });
+      }
+    }
+
+    // Real Table Slide(s) — up to 10 rows per slide × 8 columns so real data is faithfully shown!
+    const shownHeaders = tbl.headers.slice(0, 8);
+    for (let start = 0; start < Math.min(tbl.rows.length, 30); start += 10) {
+      const chunk = tbl.rows.slice(start, start + 10).map((r) => r.slice(0, 8));
+      slides.push({
+        id: `sl_${slides.length + 1}`,
+        layout: 'table',
+        kicker: 'SOURCE DATA',
+        title: start === 0 ? `${title} — Table Data` : `Table Data (Rows ${start + 1}–${start + chunk.length})`,
+        table: [shownHeaders, ...chunk],
+        speakerNotes: `Source table rows ${start + 1} to ${start + chunk.length} of ${tbl.rows.length}.`,
+      });
+      if (slides.length >= 9) break;
+    }
+
+    // Embedded Visual Chart Slide grounded directly in real table numbers
+    slides.push({
+      id: `sl_${slides.length + 1}`,
+      layout: 'visual',
+      kicker: 'VISUAL BREAKDOWN',
+      title: `${title} Chart`,
+      visual: normalizeVisualSpec(null, title, {
+        diagramType: tbl.rows.length > 8 ? 'horizontal_bar' : 'bar',
+        palette: theme === 'clean_light' || theme === 'warm_editorial' ? 'light' : theme === 'emerald_exec' ? 'emerald' : theme === 'sunset_creator' ? 'sunset' : theme === 'midnight_pitch' ? 'midnight' : 'amber',
+      }, contextText),
+      speakerNotes: 'Highlight the highest and lowest performing rows visually.',
+    });
+  }
+
+  // Real Content Slides from page sections / headings / bullets
+  const nonEmptySections = sections.filter((s) => s.bullets.length > 0);
+  if (nonEmptySections.length >= 2) {
+    for (let i = 0; i < nonEmptySections.length && slides.length < 11; i += 1) {
+      const s = nonEmptySections[i];
+      if (s.bullets.length >= 4 && i % 2 === 1) {
+        const mid = Math.ceil(s.bullets.length / 2);
+        slides.push({
+          id: `sl_${slides.length + 1}`,
+          layout: 'two_column',
+          kicker: `SECTION ${i + 1}`,
+          title: s.heading,
+          columns: [
+            { heading: 'Part 1', items: s.bullets.slice(0, mid).slice(0, 5) },
+            { heading: 'Part 2', items: s.bullets.slice(mid).slice(0, 5) },
+          ],
+          speakerNotes: s.bullets.join(' '),
+        });
+      } else {
+        slides.push({
+          id: `sl_${slides.length + 1}`,
+          layout: 'bullets',
+          kicker: `SECTION ${i + 1}`,
+          title: s.heading,
+          bullets: s.bullets.slice(0, 6),
+          speakerNotes: s.bullets.join(' '),
+        });
+      }
+    }
+  } else if (nonEmptySections.length === 1) {
+    const allB = nonEmptySections[0].bullets;
+    for (let i = 0; i < allB.length && slides.length < 10; i += 5) {
+      slides.push({
+        id: `sl_${slides.length + 1}`,
+        layout: 'bullets',
+        kicker: i === 0 ? 'OVERVIEW' : 'DETAILS',
+        title: i === 0 ? nonEmptySections[0].heading : `${nonEmptySections[0].heading} (cont.)`,
+        bullets: allB.slice(i, i + 5),
+        speakerNotes: allB.slice(i, i + 5).join(' '),
+      });
+    }
+  }
+
+  const summaryBullets = [
+    tbl ? `Includes full source dataset (${tbl.rows.length} rows × ${tbl.headers.length} columns)` : null,
+    ...nonEmptySections.slice(0, 4).map((s) => `${s.heading}: ${s.bullets[0]?.slice(0, 90) || ''}`),
+  ].filter(Boolean).slice(0, 5);
+
+  if (summaryBullets.length === 0) {
+    summaryBullets.push(cleanedPrompt || `Key highlights for ${title}`);
+  }
+
+  slides.push({
+    id: `sl_${slides.length + 1}`,
+    layout: 'summary',
+    kicker: 'TAKEAWAYS',
+    title: 'Summary & Next Steps',
+    bullets: summaryBullets,
+    speakerNotes: 'Recap key points and align on concrete follow-up actions.',
+  });
+
+  return {
+    id: uid('dck'),
+    title,
+    subtitle: options.audience ? `Prepared for ${options.audience}` : '',
+    theme,
+    audience: options.audience || '',
+    slides,
+  };
+}
+
 const VALID_VISUAL_TYPES = new Set([
   'flowchart', 'timeline', 'mindmap', 'comparison', 'pyramid', 'funnel', 'quadrant', 'cycle',
   'bar', 'horizontal_bar', 'line', 'donut', 'kpi_grid', 'infographic',
-  'swot', 'roadmap', 'radar', 'venn', 'process_chevron', 'scorecard',
+  'swot', 'roadmap', 'radar', 'venn', 'process_chevron', 'scorecard', 'data_table',
 ]);
 const VALID_PALETTES = new Set(['amber', 'midnight', 'emerald', 'sunset', 'ocean', 'crimson', 'mono', 'pastel', 'light']);
 const VALID_SLIDE_LAYOUTS = new Set(['title', 'bullets', 'two_column', 'stats', 'timeline', 'table', 'quote', 'visual', 'summary']);
@@ -1181,6 +1537,8 @@ function normalizeVisualSpec(obj, prompt, options = {}, contextText = '') {
     ? obj.palette
     : 'amber';
 
+  const tableData = extractFullTableFromText(contextText) || extractFullTableFromText(prompt);
+
   // Accept alternate array keys free models sometimes output!
   const rawItems =
     (Array.isArray(obj?.items) && obj.items) ||
@@ -1195,29 +1553,37 @@ function normalizeVisualSpec(obj, prompt, options = {}, contextText = '') {
     [];
 
   let items = rawItems
-    .slice(0, 12)
-    .map((it, idx) => ({
-      id: it?.id || `vi_${idx + 1}`,
-      label: String(it?.label || it?.title || it?.name || it?.heading || `Item ${idx + 1}`).slice(0, 56),
-      detail: it?.detail || it?.description || it?.summary || it?.text ? String(it.detail || it.description || it.summary || it.text).slice(0, 120) : '',
-      value:
-        typeof it?.value === 'number' && Number.isFinite(it.value)
-          ? it.value
-          : Number(String(it?.value ?? '').replace(/[^0-9.-]/g, '')) || undefined,
-      delta: it?.delta ? String(it.delta).slice(0, 24) : undefined,
-      group: it?.group || it?.phase || it?.category ? String(it.group || it.phase || it.category).slice(0, 32) : undefined,
-      quadrant: ['tl', 'tr', 'bl', 'br'].includes(it?.quadrant) ? it.quadrant : ['tl', 'tr', 'bl', 'br'][idx % 4],
-      icon: it?.icon ? String(it.icon) : undefined,
-    }))
+    .slice(0, 50)
+    .map((it, idx) => {
+      const cleanedNum = String(it?.value ?? '').replace(/[^0-9.-]/g, '');
+      const parsedNum = cleanedNum !== '' && Number.isFinite(Number(cleanedNum)) ? Number(cleanedNum) : undefined;
+      return {
+        id: it?.id || `vi_${idx + 1}`,
+        label: String(it?.label || it?.title || it?.name || it?.heading || `Item ${idx + 1}`).slice(0, 56),
+        detail: it?.detail || it?.description || it?.summary || it?.text ? String(it.detail || it.description || it.summary || it.text).slice(0, 180) : '',
+        value: typeof it?.value === 'number' && Number.isFinite(it.value) ? it.value : parsedNum,
+        delta: it?.delta ? String(it.delta).slice(0, 24) : undefined,
+        group: it?.group || it?.phase || it?.category ? String(it.group || it.phase || it.category).slice(0, 32) : undefined,
+        quadrant: ['tl', 'tr', 'bl', 'br'].includes(it?.quadrant) ? it.quadrant : ['tl', 'tr', 'bl', 'br'][idx % 4],
+        icon: it?.icon ? String(it.icon) : undefined,
+      };
+    })
     .filter((it) => it.label.trim());
 
-  // If LLM returned unusable JSON or < 2 items, supplement/replace with REAL items straight from user's selected text!
-  if (items.length < 2) {
-    const derived = deriveItemsFromText(contextText, prompt);
+  const derived = deriveItemsFromText(contextText, prompt);
+  const derivedWithNums = derived.filter((d) => d.value !== undefined && d.value > 0);
+  const llmWithNums = items.filter((d) => d.value !== undefined && d.value > 0);
+
+  // If a real table exists and LLM dropped ANY row, numeric value, or column detail -> use deterministic extraction preserving ALL rows & columns!
+  if (tableData && (items.length < tableData.rows.length || llmWithNums.length < derivedWithNums.length)) {
+    items = derived;
+  } else if (derivedWithNums.length >= 2 && (items.length < derivedWithNums.length || llmWithNums.length < derivedWithNums.length)) {
+    items = derived;
+  } else if (items.length < 2) {
     if (items.length === 1 && derived.length > 0) {
       const seen = new Set(items.map((it) => it.label.toLowerCase()));
       for (const d of derived) {
-        if (!seen.has(d.label.toLowerCase()) && items.length < 10) {
+        if (!seen.has(d.label.toLowerCase()) && items.length < 50) {
           items.push({ ...d, id: `vi_${items.length + 1}` });
           seen.add(d.label.toLowerCase());
         }
@@ -1225,31 +1591,47 @@ function normalizeVisualSpec(obj, prompt, options = {}, contextText = '') {
     } else if (derived.length >= 2) {
       items = derived;
     } else if (items.length === 0 && derived.length === 1) {
-      items = [derived[0], { id: 'vi_2', label: 'Key Insight', detail: String(prompt || '').slice(0, 90), quadrant: 'tr' }];
+      items = [derived[0], { id: 'vi_2', label: 'Key Insight', detail: htmlToReadableText(prompt).slice(0, 90), quadrant: 'tr' }];
     }
   }
 
+  const autoUnit = obj?.unit ? String(obj.unit).slice(0, 16) : detectUnitFromText(contextText);
+
   return {
     id: uid('vis'),
-    title: String(obj?.title || prompt.split('\n')[0].replace(/^create a visual summary & chart of:\s*/i, '').slice(0, 62) || 'Visual Summary').slice(0, 80),
-    subtitle: obj?.subtitle ? String(obj.subtitle).slice(0, 120) : '',
+    title: String(obj?.title || prompt.split('\n')[0].replace(/^create a visual (?:summary & chart|chart).*?:\s*/i, '').slice(0, 62) || 'Visual Summary').slice(0, 80),
+    subtitle: obj?.subtitle ? String(obj.subtitle).slice(0, 120) : tableData ? `${tableData.rows.length} rows × ${tableData.headers.length} columns` : '',
     type,
     palette,
     axisLabels: obj?.axisLabels || { top: 'High Impact', bottom: 'Low Impact', left: 'Low Effort', right: 'High Effort' },
-    unit: obj?.unit ? String(obj.unit).slice(0, 16) : '',
+    unit: autoUnit,
     items,
+    ...(tableData ? { tableData } : {}),
   };
 }
 
-function normalizeDeckSpec(obj, prompt, options = {}) {
+function normalizeDeckSpec(obj, prompt, options = {}, contextText = '') {
   const theme = VALID_DECK_THEMES.has(options.theme)
     ? options.theme
     : VALID_DECK_THEMES.has(obj?.theme)
     ? obj.theme
     : 'dark_studio';
 
+  const fallbackDeck = deriveDeckFromText(contextText, prompt, options);
+  const tbl = extractFullTableFromText(contextText) || extractFullTableFromText(prompt);
+  const deckVisPalette =
+    theme === 'clean_light' || theme === 'warm_editorial'
+      ? 'light'
+      : theme === 'emerald_exec'
+      ? 'emerald'
+      : theme === 'sunset_creator'
+      ? 'sunset'
+      : theme === 'midnight_pitch'
+      ? 'midnight'
+      : 'amber';
+
   const rawSlides = Array.isArray(obj?.slides) ? obj.slides : [];
-  const slides = rawSlides.slice(0, 18).map((s, idx) => {
+  let slides = rawSlides.slice(0, 18).map((s, idx) => {
     const layout = VALID_SLIDE_LAYOUTS.has(s?.layout)
       ? s.layout
       : idx === 0
@@ -1258,14 +1640,14 @@ function normalizeDeckSpec(obj, prompt, options = {}) {
     return {
       id: s?.id || `sl_${idx + 1}`,
       layout,
-      title: String(s?.title || (idx === 0 ? obj?.title || 'Presentation' : `Slide ${idx + 1}`)).slice(0, 90),
+      title: String(s?.title || (idx === 0 ? obj?.title || fallbackDeck.title : `Slide ${idx + 1}`)).slice(0, 90),
       subtitle: s?.subtitle ? String(s.subtitle).slice(0, 160) : '',
       kicker: s?.kicker ? String(s.kicker).slice(0, 40) : '',
-      bullets: Array.isArray(s?.bullets) ? s.bullets.map((b) => String(b).slice(0, 180)).slice(0, 6) : undefined,
+      bullets: Array.isArray(s?.bullets) ? s.bullets.map((b) => String(b).slice(0, 200)).slice(0, 8) : undefined,
       columns: Array.isArray(s?.columns)
         ? s.columns.slice(0, 3).map((c) => ({
             heading: String(c?.heading || 'Column').slice(0, 48),
-            items: Array.isArray(c?.items) ? c.items.map((x) => String(x).slice(0, 140)).slice(0, 5) : [],
+            items: Array.isArray(c?.items) ? c.items.map((x) => String(x).slice(0, 160)).slice(0, 6) : [],
           }))
         : undefined,
       stats: Array.isArray(s?.stats)
@@ -1276,42 +1658,49 @@ function normalizeDeckSpec(obj, prompt, options = {}) {
           }))
         : undefined,
       table: Array.isArray(s?.table)
-        ? s.table.slice(0, 6).map((row) => (Array.isArray(row) ? row.slice(0, 5).map((cell) => String(cell ?? '').slice(0, 60)) : []))
+        ? s.table.slice(0, 12).map((row) => (Array.isArray(row) ? row.slice(0, 8).map((cell) => String(cell ?? '').slice(0, 80)) : []))
         : undefined,
       quote: s?.quote && typeof s.quote === 'object'
         ? { text: String(s.quote.text || '').slice(0, 260), author: s.quote.author ? String(s.quote.author).slice(0, 60) : '' }
         : undefined,
       visual: s?.visual && typeof s.visual === 'object'
-        ? normalizeVisualSpec(s.visual, s?.title || prompt, { palette: theme === 'clean_light' ? 'light' : theme === 'emerald_exec' ? 'emerald' : theme === 'sunset_creator' ? 'sunset' : theme === 'midnight_pitch' ? 'midnight' : 'amber' })
+        ? normalizeVisualSpec(s.visual, s?.title || prompt, { palette: deckVisPalette }, contextText)
         : undefined,
       speakerNotes: s?.speakerNotes ? String(s.speakerNotes).slice(0, 500) : '',
     };
   });
 
-  if (slides.length === 0) {
-    slides.push(
-      {
-        id: 'sl_1',
-        layout: 'title',
-        kicker: 'PRESENTATION',
-        title: String(obj?.title || prompt.slice(0, 64) || 'Project Deck'),
-        subtitle: options.audience ? `Prepared for ${options.audience}` : 'Generated by Ont Ai',
-        speakerNotes: 'Introduce the agenda and goals of this presentation.',
-      },
-      {
-        id: 'sl_2',
-        layout: 'bullets',
-        title: 'Key Highlights',
-        bullets: ['Define the core objective', 'Review current data and insights', 'Align on owners and timeline'],
-        speakerNotes: 'Walk through the three core takeaways.',
+  // Never serve an empty/generic/placeholder deck when real context exists!
+  const hasRealContent = slides.some(
+    (s) =>
+      (s.layout !== 'title' && ((s.bullets?.length || 0) > 0 || (s.columns?.length || 0) > 0 || (s.stats?.length || 0) > 0 || (s.table?.length || 0) > 1 || (s.visual?.items?.length || 0) >= 2))
+  );
+  if (slides.length === 0 || !hasRealContent) {
+    return fallbackDeck;
+  }
+
+  // If the user's source had a real table and the LLM dropped the table slide or truncated rows, inject real table & visual slides!
+  if (tbl && tbl.rows.length > 0) {
+    const hasTableSlide = slides.some((s) => s.layout === 'table' && (s.table?.length || 0) >= Math.min(tbl.rows.length + 1, 10));
+    if (!hasTableSlide) {
+      const realTableSlides = fallbackDeck.slides.filter((s) => s.layout === 'table');
+      const insertAt = Math.min(slides.length, 2);
+      slides = [...slides.slice(0, insertAt), ...realTableSlides, ...slides.slice(insertAt)].slice(0, 18);
+    }
+    const hasVisualSlide = slides.some((s) => s.layout === 'visual' && s.visual);
+    if (!hasVisualSlide) {
+      const realVis = fallbackDeck.slides.find((s) => s.layout === 'visual');
+      if (realVis) {
+        const insertAt = Math.max(1, slides.length - 1);
+        slides = [...slides.slice(0, insertAt), realVis, ...slides.slice(insertAt)].slice(0, 18);
       }
-    );
+    }
   }
 
   return {
     id: uid('dck'),
-    title: String(obj?.title || slides[0]?.title || prompt.slice(0, 60) || 'Presentation Deck').slice(0, 80),
-    subtitle: obj?.subtitle ? String(obj.subtitle).slice(0, 140) : '',
+    title: String(obj?.title || fallbackDeck.title || slides[0]?.title || 'Presentation Deck').slice(0, 80),
+    subtitle: obj?.subtitle ? String(obj.subtitle).slice(0, 140) : fallbackDeck.subtitle || '',
     theme,
     audience: options.audience || obj?.audience || '',
     slides,
@@ -1419,14 +1808,15 @@ export async function runAiStructuredArtifact({
           'You are a world-class visual thinking & infographic designer (like Napkin AI + Observable Charts).',
           'Respond with STRICT VALID JSON ONLY — NO markdown prose, NO explanation.',
           'Schema:',
-          '{"title":"Crisp Visual Title","subtitle":"1-line executive takeaway","type":"flowchart|timeline|mindmap|comparison|pyramid|funnel|quadrant|cycle|bar|horizontal_bar|line|donut|kpi_grid|infographic|swot|roadmap|radar|venn|process_chevron|scorecard","palette":"amber|midnight|emerald|sunset|ocean|crimson|mono|pastel|light","unit":"optional like %, $, hrs","axisLabels":{"top":"High Impact","bottom":"Low Impact","left":"Low Effort","right":"High Effort"},"items":[{"label":"2-4 word title","detail":"concise 4-12 word insight","value":42,"delta":"+12%","group":"Option A or B or Now/Next/Later","quadrant":"tl|tr|bl|br","icon":"target|rocket|bolt|users|chart|shield|layers|check|clock|star|lightbulb|trending"}]}',
-          'Provide 4 to 8 crisp, high-signal, non-overlapping items with matching icon tags. For numeric types (bar, horizontal_bar, line, donut, kpi_grid, infographic), include numeric `value` fields extracted directly from the user text/tables/attachments (or realistic illustrative metrics if absent).',
+          '{"title":"Crisp Visual Title","subtitle":"1-line executive takeaway","type":"flowchart|timeline|mindmap|comparison|pyramid|funnel|quadrant|cycle|bar|horizontal_bar|line|donut|kpi_grid|infographic|swot|roadmap|radar|venn|process_chevron|scorecard|data_table","palette":"amber|midnight|emerald|sunset|ocean|crimson|mono|pastel|light","unit":"optional like %, $, hrs","axisLabels":{"top":"High Impact","bottom":"Low Impact","left":"Low Effort","right":"High Effort"},"items":[{"label":"2-4 word title","detail":"concise 4-12 word insight","value":42,"delta":"+12%","group":"Option A or B or Now/Next/Later","quadrant":"tl|tr|bl|br","icon":"target|rocket|bolt|users|chart|shield|layers|check|clock|star|lightbulb|trending"}]}',
+          'Provide ALL rows from source data (up to 50 items — NEVER drop rows or summarize away records!). When source data is a table/CSV/HTML list with numeric columns (e.g. Salary, Revenue, Budget, Score, Users, Count), you MUST extract EVERY row with its exact numeric `value` (strip commas/currency symbols), pack the remaining columns into `detail`, and set `unit` (e.g. "₹", "$", "%"). NEVER output value 0 when a real number exists!',
           'For comparison, assign group "Option A" or "Option B". For quadrant, spread items across tl, tr, bl, br.',
         ].join('\n');
 
+  const readableCtx = contextText ? htmlToReadableText(contextText) : '';
   const userPrompt = [
-    contextText ? `PRIMARY SOURCE DATA (MUST extract exact labels, concepts, and numbers directly from this — NEVER invent generic filler like Discover/Plan/Execute/Review!):\n${contextText.slice(0, 12000)}\n` : '',
-    `USER REQUEST: ${cleanPrompt}`,
+    readableCtx ? `PRIMARY SOURCE DATA (MUST extract exact labels, concepts, headings, and ALL rows/columns/numbers directly from this — NEVER invent filler or set real numbers to 0!):\n${readableCtx.slice(0, 24000)}\n` : '',
+    `USER REQUEST: ${htmlToReadableText(cleanPrompt)}`,
     mode === 'deck'
       ? `OPTIONS: slideCount=${options.slideCount || 8}, audience=${options.audience || 'General'}, theme=${options.theme || 'dark_studio'}, detail=${options.detail || 'Executive'}`
       : `OPTIONS: preferredType=${options.diagramType || 'auto'}, palette=${options.palette || 'amber'}, detail=${options.detail || 'Executive'}`,
@@ -1447,7 +1837,7 @@ export async function runAiStructuredArtifact({
   const parsed = extractJsonObject(reply);
   const artifact =
     mode === 'deck'
-      ? { kind: 'deck', data: normalizeDeckSpec(parsed, cleanPrompt, options) }
+      ? { kind: 'deck', data: normalizeDeckSpec(parsed, cleanPrompt, options, contextText) }
       : { kind: 'visual', data: normalizeVisualSpec(parsed, cleanPrompt, options, contextText) };
 
   const summaryText =
@@ -1489,5 +1879,351 @@ export async function runAiStructuredArtifact({
       meta,
       createdAt: ats,
     },
+  };
+}
+
+// Fast deterministic refiner for instant sorting, top-N, layout & palette switches, and full-table restore
+function tryInstantRefine(mode, currentSpec, instruction) {
+  const raw = String(instruction || '').trim();
+  const low = raw.toLowerCase();
+  if (!currentSpec || typeof currentSpec !== 'object') return null;
+
+  if (mode === 'visual') {
+    const next = JSON.parse(JSON.stringify(currentSpec));
+    let touched = false;
+
+    // Layout switch
+    const layoutMap = [
+      ['full table', 'data_table'],
+      ['data table', 'data_table'],
+      ['horizontal bar', 'horizontal_bar'],
+      ['ranked bar', 'horizontal_bar'],
+      ['chevron', 'process_chevron'],
+      ['mind map', 'mindmap'],
+      ['mindmap', 'mindmap'],
+      ['flowchart', 'flowchart'],
+      ['timeline', 'timeline'],
+      ['roadmap', 'roadmap'],
+      ['comparison', 'comparison'],
+      ['pyramid', 'pyramid'],
+      ['funnel', 'funnel'],
+      ['quadrant', 'quadrant'],
+      ['2x2', 'quadrant'],
+      ['cycle', 'cycle'],
+      ['swot', 'swot'],
+      ['venn', 'venn'],
+      ['radar', 'radar'],
+      ['scorecard', 'scorecard'],
+      ['infographic', 'infographic'],
+      ['donut', 'donut'],
+      ['pie', 'donut'],
+      ['line chart', 'line'],
+      ['bar chart', 'bar'],
+      ['kpi', 'kpi_grid'],
+    ];
+    if (/\b(switch|change|make|turn|convert|show\s+as|view\s+as|full\s+table)\b/.test(low) && !/\b(and|then|group|filter|average|dept|department|add|remove)\b/.test(low)) {
+      for (const [phrase, vt] of layoutMap) {
+        if (low.includes(phrase)) {
+          next.type = vt;
+          touched = true;
+          break;
+        }
+      }
+    }
+
+    // Palette switch
+    for (const pk of VALID_PALETTES) {
+      if (new RegExp(`\\b(?:palette|theme|color|style)\\s+(?:to\\s+)?${pk}\\b|\\b${pk}\\s+(?:palette|theme)\\b`, 'i').test(low)) {
+        next.palette = pk;
+        touched = true;
+        break;
+      }
+    }
+
+    // Restore all rows from tableData
+    if (/\b(show\s+all|all\s+rows|restore|reset)\b/.test(low) && next.tableData?.rows?.length) {
+      const rebuilt = deriveItemsFromText(
+        `| ${next.tableData.headers.join(' | ')} |\n| ${next.tableData.headers.map(() => '---').join(' | ')} |\n` +
+          next.tableData.rows.map((r) => `| ${r.join(' | ')} |`).join('\n'),
+        next.title || ''
+      );
+      if (rebuilt.length) {
+        next.items = rebuilt;
+        touched = true;
+      }
+    }
+
+    // Sorting (only when no other complex grouping instruction)
+    if (/\bsort\b/.test(low) && !/\b(group|combine|average|sum\s+by)\b/.test(low) && Array.isArray(next.items)) {
+      const isAlpha = /\b(alpha|name|a-z|z-a|label)\b/.test(low);
+      const isAsc = /\b(asc|ascending|low(?:est)?\s+to\s+high|a-z|smallest)\b/.test(low);
+      const isDesc = /\b(desc|descending|high(?:est)?\s+to\s+low|z-a|largest|biggest)\b/.test(low);
+      if (isAlpha) {
+        next.items.sort((a, b) => (isDesc ? b.label.localeCompare(a.label) : a.label.localeCompare(b.label)));
+        touched = true;
+      } else if (isAsc || isDesc || /\bsort\b/.test(low)) {
+        const dir = isAsc ? 1 : -1;
+        next.items.sort((a, b) => dir * ((Number(a.value) || 0) - (Number(b.value) || 0)));
+        touched = true;
+      }
+    }
+
+    // Top N slice
+    const topMatch = low.match(/\btop\s+(\d{1,2})\b/);
+    if (topMatch && Array.isArray(next.items)) {
+      const n = Math.max(1, Math.min(50, Number(topMatch[1])));
+      next.items = [...next.items].sort((a, b) => (Number(b.value) || 0) - (Number(a.value) || 0)).slice(0, n);
+      next.subtitle = `Top ${n} by value`;
+      touched = true;
+    }
+
+    if (touched) {
+      return { kind: 'visual', data: next };
+    }
+  }
+
+  if (mode === 'deck') {
+    const next = JSON.parse(JSON.stringify(currentSpec));
+    let touched = false;
+    const themeMap = [
+      ['dark', 'dark_studio'],
+      ['editorial', 'warm_editorial'],
+      ['warm', 'warm_editorial'],
+      ['midnight', 'midnight_pitch'],
+      ['light', 'clean_light'],
+      ['emerald', 'emerald_exec'],
+      ['sunset', 'sunset_creator'],
+    ];
+    if (/\btheme\b/.test(low) && !/\b(and|also|rewrite|add|remove)\b/.test(low)) {
+      for (const [k, id] of themeMap) {
+        if (low.includes(k)) {
+          next.theme = id;
+          touched = true;
+          break;
+        }
+      }
+    }
+    const rmMatch = low.match(/\b(?:remove|delete)\s+slide\s+(\d+)\b/);
+    if (rmMatch && Array.isArray(next.slides) && next.slides.length > 1) {
+      const idx = Number(rmMatch[1]) - 1;
+      if (idx >= 0 && idx < next.slides.length) {
+        next.slides.splice(idx, 1);
+        touched = true;
+      }
+    }
+    if (touched) {
+      return { kind: 'deck', data: next };
+    }
+  }
+
+  return null;
+}
+
+export async function refineAiArtifact({
+  mode,
+  currentSpec,
+  instruction,
+  selectedModel = 'auto',
+  autoFreeOnly = true,
+}) {
+  const cleanInst = String(instruction || '').trim();
+  if (!cleanInst) throw new Error('Refinement instruction is required');
+  if (!currentSpec || typeof currentSpec !== 'object') throw new Error('Current chart or deck is required');
+
+  // Check instant deterministic refiner first for snappy sorting / top-N / layout / theme updates
+  const instant = tryInstantRefine(mode, currentSpec, cleanInst);
+  if (instant) {
+    return {
+      artifact: instant,
+      modelName: 'Instant Engine',
+      latencyMs: 1,
+      modeUsed: 'instant',
+    };
+  }
+
+  const preserveTable = mode === 'visual' && currentSpec.tableData ? currentSpec.tableData : null;
+  const specForPrompt = preserveTable
+    ? { ...currentSpec, tableData: { headers: preserveTable.headers, rows: preserveTable.rows.slice(0, 60) } }
+    : currentSpec;
+
+  const systemPrompt =
+    mode === 'deck'
+      ? [
+          'You are refining an EXISTING presentation deck JSON in place inside Ontorage.',
+          'Apply the user instruction precisely while KEEPING all real data, numbers, table rows, and unrelated slides intact.',
+          'Respond with STRICT VALID JSON ONLY matching the exact input DeckSpec schema.',
+          'Valid slide layouts: title|bullets|two_column|stats|timeline|table|quote|visual|summary.',
+          'Valid themes: dark_studio|warm_editorial|midnight_pitch|clean_light|emerald_exec|sunset_creator.',
+        ].join('\n')
+      : [
+          'You are refining an EXISTING data visual / chart JSON in place inside Ontorage.',
+          'Apply the user instruction precisely (sorting, filtering, grouping, aggregating, changing type/palette/titles/copy, adding insights) while staying 100% faithful to the real numbers in `items` and `tableData`.',
+          'Respond with STRICT VALID JSON ONLY matching the exact input VisualSpec schema (keep `title`, `subtitle`, `type`, `palette`, `unit`, `items` array).',
+          'Valid types: flowchart|timeline|mindmap|comparison|pyramid|funnel|quadrant|cycle|bar|horizontal_bar|line|donut|kpi_grid|infographic|swot|roadmap|radar|venn|process_chevron|scorecard|data_table.',
+          'Valid palettes: amber|midnight|emerald|sunset|ocean|crimson|mono|pastel|light.',
+        ].join('\n');
+
+  const userPrompt = [
+    `CURRENT ${mode.toUpperCase()} JSON:\n${JSON.stringify(specForPrompt).slice(0, 22000)}`,
+    `REFINEMENT INSTRUCTION: ${cleanInst}`,
+  ].join('\n\n');
+
+  const { winner, reply, latencyMs } = await pickAndCallCandidates({
+    systemPrompt,
+    userPrompt,
+    selectedModel,
+    autoFreeOnly,
+    jsonMode: true,
+  });
+
+  const parsed = extractJsonObject(reply);
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('AI did not return valid JSON for this refinement. Try a simpler instruction.');
+  }
+
+  let data;
+  if (mode === 'deck') {
+    data = normalizeDeckSpec(
+      { ...currentSpec, ...parsed },
+      currentSpec.title || cleanInst,
+      { theme: VALID_DECK_THEMES.has(parsed.theme) ? parsed.theme : currentSpec.theme, audience: currentSpec.audience },
+      ''
+    );
+    data.id = currentSpec.id || data.id;
+  } else {
+    const reqType = VALID_VISUAL_TYPES.has(parsed.type) ? parsed.type : currentSpec.type;
+    const reqPal = VALID_PALETTES.has(parsed.palette) ? parsed.palette : currentSpec.palette;
+    const rawItems = Array.isArray(parsed.items) ? parsed.items : currentSpec.items || [];
+    const safeItems = rawItems
+      .slice(0, 50)
+      .map((it, idx) => {
+        const cleanedNum = String(it?.value ?? '').replace(/[^0-9.-]/g, '');
+        const parsedNum = cleanedNum !== '' && Number.isFinite(Number(cleanedNum)) ? Number(cleanedNum) : undefined;
+        return {
+          id: it?.id || `vi_${idx + 1}`,
+          label: String(it?.label || `Item ${idx + 1}`).slice(0, 56),
+          detail: it?.detail ? String(it.detail).slice(0, 180) : '',
+          value: typeof it?.value === 'number' && Number.isFinite(it.value) ? it.value : parsedNum,
+          delta: it?.delta ? String(it.delta).slice(0, 24) : undefined,
+          group: it?.group ? String(it.group).slice(0, 32) : undefined,
+          quadrant: ['tl', 'tr', 'bl', 'br'].includes(it?.quadrant) ? it.quadrant : ['tl', 'tr', 'bl', 'br'][idx % 4],
+          icon: it?.icon ? String(it.icon) : undefined,
+        };
+      })
+      .filter((it) => it.label.trim());
+    data = {
+      ...currentSpec,
+      ...parsed,
+      id: currentSpec.id || uid('vis'),
+      title: String(parsed.title || currentSpec.title || 'Visual').slice(0, 80),
+      subtitle: parsed.subtitle !== undefined ? String(parsed.subtitle || '').slice(0, 120) : currentSpec.subtitle || '',
+      type: reqType,
+      palette: reqPal,
+      unit: parsed.unit !== undefined ? String(parsed.unit || '').slice(0, 16) : currentSpec.unit || '',
+      items: safeItems.length ? safeItems : currentSpec.items,
+      ...(preserveTable ? { tableData: preserveTable } : {}),
+    };
+  }
+
+  return {
+    artifact: { kind: mode, data },
+    modelName: winner.name || winner.modelId,
+    latencyMs,
+    modeUsed: 'ai',
+  };
+}
+
+function parseTimestampToSec(raw) {
+  const parts = String(raw || '').trim().split(':').map((n) => Number(n));
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return null;
+}
+
+export async function generateVideoChapters({
+  item,
+  selectedModel = 'auto',
+  autoFreeOnly = true,
+}) {
+  const title = String(item?.title || 'Video').trim();
+  const desc = String(item?.textContent || '').trim();
+  const dur = Number(item?.durationSec || 0);
+  const existingNotes = (item?.notes || []).map((n) => `${n.timestampSec != null ? `${Math.floor(n.timestampSec / 60)}:${String(n.timestampSec % 60).padStart(2, '0')} ` : ''}${n.text}`).join('\n');
+
+  // If the post description already contains explicit timestamps (e.g. YouTube chapters), parse them immediately!
+  const explicit = [];
+  const lineRe = /(?:^|\n)\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*[-–—|•:]?\s*(.{2,110})/g;
+  let m;
+  while ((m = lineRe.exec(desc)) !== null) {
+    const sec = parseTimestampToSec(m[1]);
+    if (sec !== null && (dur <= 0 || sec <= dur)) {
+      explicit.push({ timestampSec: sec, text: m[2].trim().slice(0, 120) });
+    }
+  }
+  if (explicit.length >= 2) {
+    return {
+      chapters: explicit.slice(0, 16),
+      source: 'description',
+    };
+  }
+
+  const systemPrompt = [
+    'You generate concise timestamped video chapters and study cues.',
+    'Respond with STRICT VALID JSON ONLY — NO markdown prose.',
+    'Schema: {"chapters":[{"timestampSec":0,"text":"Intro — hook and agenda"}]}',
+    'Produce 4 to 8 realistic, ordered chapters spanning 0 up to the video duration (if unknown, span 0 to 300s). Ground titles in the provided title, description, and existing notes.',
+  ].join('\n');
+
+  const userPrompt = [
+    `TITLE: ${title}`,
+    `PLATFORM: ${item?.platform || 'video'}`,
+    dur > 0 ? `DURATION: ${Math.floor(dur)} seconds` : 'DURATION: unknown',
+    desc ? `POST / DESCRIPTION:\n${desc.slice(0, 3500)}` : '',
+    existingNotes ? `EXISTING NOTES:\n${existingNotes.slice(0, 2000)}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  try {
+    const { reply } = await pickAndCallCandidates({
+      systemPrompt,
+      userPrompt,
+      selectedModel,
+      autoFreeOnly,
+      jsonMode: true,
+    });
+    const parsed = extractJsonObject(reply);
+    const list = Array.isArray(parsed?.chapters) ? parsed.chapters : [];
+    const normalized = list
+      .slice(0, 12)
+      .map((c) => ({
+        timestampSec: Math.max(0, Math.floor(Number(c?.timestampSec) || 0)),
+        text: String(c?.text || c?.label || c?.title || '').trim().slice(0, 140),
+      }))
+      .filter((c) => c.text && (dur <= 0 || c.timestampSec <= dur))
+      .sort((a, b) => a.timestampSec - b.timestampSec);
+    if (normalized.length >= 2) {
+      return { chapters: normalized, source: 'ai' };
+    }
+  } catch {
+    // Graceful deterministic fallback below
+  }
+
+  // Deterministic chapter scaffold based on actual sentences/duration
+  const span = dur > 0 ? dur : 240;
+  const sentences = desc.split(/(?<=[.!?])\s+|\n+/).map((s) => s.trim()).filter((s) => s.length > 8);
+  const count = Math.min(5, Math.max(3, sentences.length + 1));
+  const labels = [
+    `Intro: ${title.slice(0, 64)}`,
+    ...sentences.slice(0, count - 2).map((s) => s.slice(0, 90)),
+    'Key takeaways & wrap-up',
+  ].slice(0, count);
+  return {
+    chapters: labels.map((text, idx) => ({
+      timestampSec: Math.floor((idx / Math.max(1, labels.length)) * span),
+      text,
+    })),
+    source: 'auto',
   };
 }
